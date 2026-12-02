@@ -449,11 +449,16 @@ def create_app(test_config=None):
         except ValueError as error:
             flash(str(error), "error")
             return redirect(url_for("index", dialog="import"))
-        urls_by_email = {}
+        urls_by_email, emails_without_url = {}, set()
         if not is_backup:
             for contact in contacts:
-                if contact["email"] and contact["url"]:
-                    urls_by_email.setdefault(contact["email"], set()).add(contact["url"].casefold())
+                email = contact["email"].casefold()
+                if not email:
+                    continue
+                if contact["url"]:
+                    urls_by_email.setdefault(email, set()).add(contact["url"].casefold())
+                else:
+                    emails_without_url.add(email)
         disputed_emails = {email for email, urls in urls_by_email.items() if len(urls) > 1}
 
         connection = db()
@@ -466,7 +471,7 @@ def create_app(test_config=None):
         imported = updated = duplicates = conflicts = 0
         seen_keys, matched_ids = set(), set()
         for contact in contacts:
-            if contact["email"] in disputed_emails:
+            if contact["email"].casefold() in disputed_emails:
                 conflicts += 1
                 continue
             contact_keys = identity_keys(contact)
@@ -492,6 +497,8 @@ def create_app(test_config=None):
             matched_ids.add(row["id"])
             seen_keys.update(identity_keys(row))
             changes = {key: contact[key] for key in PROFILE_FIELDS if contact[key] and contact[key] != row[key]}
+            if row["email"].casefold() in emails_without_url:
+                changes.pop("email", None)
             if not changes:
                 duplicates += 1
                 continue

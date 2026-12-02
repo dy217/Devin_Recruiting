@@ -160,6 +160,33 @@ def test_reimport_rejects_an_email_claimed_by_distinct_profiles(client, app, rev
     assert records(app) == original
 
 
+def test_reimport_does_not_split_a_profile_when_the_file_also_uses_its_old_email(client, app):
+    header = b"First Name,Last Name,URL,Email Address,Company\n"
+    initial = header + b"Ava,Fable,https://www.linkedin.com/in/ava,old@example.test,Old Lab\n"
+    post(client, "/import", {"file": (io.BytesIO(initial), "Connections.csv")})
+    contact, = records(app)
+    post(client, f'/contacts/{contact["id"]}', {**contact, "stage": "Interviewing", "notes": "Keep this"})
+    raw = header + (
+        b"Ava,Fable,https://www.linkedin.com/in/ava,new@example.test,New Lab\n"
+        b"Ava,Fable,,old@example.test,Old Lab\n"
+    )
+    post(client, "/import", {"file": (io.BytesIO(raw), "Connections.csv")})
+    only_contact, = records(app)
+    assert only_contact["company"] == "New Lab"
+    post(client, "/import", {"file": (io.BytesIO(raw), "Connections.csv")})
+    assert records(app) == [only_contact]
+    assert only_contact["id"] == contact["id"]
+    assert only_contact["email"] == "old@example.test"
+    assert only_contact["notes"] == "Keep this"
+    assert only_contact["stage"] == "Interviewing"
+
+    unambiguous = header + b"Ava,Fable,https://www.linkedin.com/in/ava,new@example.test,New Lab\n"
+    post(client, "/import", {"file": (io.BytesIO(unambiguous), "Connections.csv")})
+    refreshed, = records(app)
+    assert refreshed["id"] == contact["id"]
+    assert refreshed["email"] == "new@example.test"
+
+
 @pytest.mark.parametrize("raw", [b"not,a,connections,file", b"\xff\xfe", b'First Name,Last Name\n"unterminated,field', b"First Name,Last Name\n,\n"])
 def test_bad_imports_are_friendly_and_atomic(client, app, raw):
     response = post(client, "/import", {"file": (io.BytesIO(raw), "bad.csv")})
