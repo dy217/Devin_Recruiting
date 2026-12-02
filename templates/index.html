@@ -1,0 +1,87 @@
+{% extends 'base.html' %}
+{% from 'macros.html' import icon, csrf, person_fields with context %}
+{% block body %}
+<aside class="sidebar">
+  <a class="brand" href="/"><img src="{{ url_for('static', filename='icon-192.png') }}" alt="" width="32" height="32">Relay<span>recruiting</span></a>
+  <div class="workspace-label"><span class="workspace-mark">D</span><div>Personal workspace<small>Your recruiting network</small></div></div>
+  <p class="nav-label">Workspace</p>
+  <nav aria-label="Workspace">
+    <a class="nav-item {{ 'active' if view == 'all' }}" href="{{ url_for('index') }}" {% if view == 'all' %}aria-current="page"{% endif %}>{{ icon('people') }}Connections<span>{{ total }}</span></a>
+    <a class="nav-item {{ 'active' if view == 'followups' }}" href="{{ url_for('index', view='followups') }}" {% if view == 'followups' %}aria-current="page"{% endif %}>{{ icon('clock') }}Follow-ups{% if due_count %}<span>{{ due_count }}</span>{% endif %}</a>
+    <a class="nav-item {{ 'active' if view == 'archived' }}" href="{{ url_for('index', view='archived') }}" {% if view == 'archived' %}aria-current="page"{% endif %}>{{ icon('archive') }}Archive{% if archived_count %}<span>{{ archived_count }}</span>{% endif %}</a>
+  </nav>
+  <div class="sidebar-bottom">
+    <div class="tip-card">{{ icon('link', 18) }}<strong>Your network. Your next hire.</strong><p>Import once. Build relationships one conversation at a time.</p><button class="text-button" data-open="import-dialog">How to import {{ icon('arrow', 13) }}</button></div>
+    <a class="request-link" href="https://app.devin.ai/sessions/cb6b543f60e8481d8ab5c9006313b2d7" target="_blank" rel="noopener">Request changes {{ icon('arrow', 12) }}</a>
+  </div>
+</aside>
+<div class="app-shell">
+  <header class="topbar"><div><span class="mobile-brand">Relay <span>/</span></span>Workspace <span class="breadcrumb">/</span> <strong>{{ 'Follow-ups' if view == 'followups' else 'Archive' if view == 'archived' else 'Connections' }}</strong></div><span class="private-label"><span></span>Private workspace</span></header>
+  <main id="main">
+    <nav class="mobile-nav" aria-label="Mobile workspace"><a href="/">Connections</a><a href="/?view=followups">Follow-ups{% if due_count %} ({{ due_count }}){% endif %}</a><a href="/?view=archived">Archive</a></nav>
+    {% with messages = get_flashed_messages(with_categories=true) %}{% for category, message in messages %}<div class="notice {{ category }}" role="status">{{ icon('check' if category == 'success' else 'clock', 18) }}<span>{{ message }}</span></div>{% endfor %}{% endwith %}
+    <section class="page-heading">
+      <div><p class="eyebrow">Your recruiting network</p><h1>{{ 'Follow-ups' if view == 'followups' else 'Archive' if view == 'archived' else 'Connections' }}</h1><p>{{ 'A little follow-through goes a long way. Here’s who’s due.' if view == 'followups' else 'Relationships on pause. Restore a connection whenever you’re ready.' if view == 'archived' else 'Good opportunities start with people you already know.' }}</p></div>
+      <div class="heading-actions"><a class="button" href="{{ url_for('export_contacts') }}">{{ icon('download', 16) }}<span>Export</span></a><button class="button primary" data-open="import-dialog">{{ icon('upload', 16) }}Import connections</button></div>
+    </section>
+    <section class="stats" aria-label="Recruiting overview">
+      <a class="stat" href="/"><div><span>Total connections</span>{{ icon('people', 18) }}</div><strong>{{ total }}</strong><small>People in your network</small></a>
+      <a class="stat" href="/?layout=board"><div><span>In conversation</span>{{ icon('chat', 18) }}</div><strong>{{ conversations }}</strong><small>From first contact to offer</small></a>
+      <a class="stat" href="/?view=followups"><div><span>Follow-ups due</span>{{ icon('clock', 18) }}</div><strong class="{{ 'attention' if due_count }}">{{ due_count }}</strong><small>Today and overdue</small></a>
+      <a class="stat" href="/?stage=Hired"><div><span>Hired</span>{{ icon('check', 18) }}</div><strong>{{ hired }}</strong><small>Great connections, new beginnings</small></a>
+    </section>
+    {% if has_demo %}<div class="sample-banner"><span>{{ icon('spark', 16) }} You’re exploring fictional sample connections.</span><form action="/sample/clear" method="post">{{ csrf() }}<button class="text-button">Remove samples</button></form></div>{% endif %}
+    <section class="connections-panel" aria-label="Connections">
+      <div class="panel-heading"><div><h2>{{ 'Due for a follow-up' if view == 'followups' else 'Archived connections' if view == 'archived' else 'Your connections' }} <span class="count">{{ filtered_count }}</span></h2><p>{{ 'Keep the conversation moving.' if view == 'followups' else 'A clear view of every relationship.' }}</p></div><button class="button" data-open="add-dialog">{{ icon('plus', 16) }}Add connection</button></div>
+      <div class="toolbar">
+        <form class="filters" method="get" role="search">
+          <input type="hidden" name="view" value="{{ view }}"><input type="hidden" name="layout" value="{{ layout }}">
+          <div class="search-field">{{ icon('search', 18) }}<input type="search" name="q" value="{{ query }}" aria-label="Search connections" placeholder="Search name, company, role, or notes…"><button class="search-submit" aria-label="Search">↵</button></div>
+          <label class="sr-only" for="stage-filter">Filter by stage</label><select id="stage-filter" name="stage" data-submit><option value="">All stages</option>{% for s in stages %}<option value="{{ s }}" {{ 'selected' if stage == s }}>{{ s }}</option>{% endfor %}</select><noscript><button class="button">Apply filters</button></noscript>
+          {% if query or stage %}<a class="text-button" href="{{ url_for('index', view=view, layout=layout) }}">Clear</a>{% endif %}
+        </form>
+        <div class="view-toggle" aria-label="View layout"><a aria-label="List view" title="List view" class="{{ 'selected' if layout == 'list' }}" href="{{ url_for('index', view=view, q=query, stage=stage, layout='list') }}">{{ icon('list', 18) }}</a><a aria-label="Board view" title="Board view" class="{{ 'selected' if layout == 'board' }}" href="{{ url_for('index', view=view, q=query, stage=stage, layout='board') }}">{{ icon('board', 18) }}</a></div>
+      </div>
+      {% if contacts %}
+        {% if layout == 'list' %}
+        <div class="table-wrap"><table><thead><tr><th>Connection</th><th>Company & role</th><th>Stage</th><th>Follow-up</th><th><span class="sr-only">Profile</span></th></tr></thead><tbody>
+        {% for c in contacts %}<tr>
+          <td><a class="person-link" href="{{ url_for('index', person=c.id, view=view, q=query, stage=stage, layout=layout) }}"><span class="avatar color-{{ loop.index % 5 }}">{{ c.first_name[:1] }}{{ c.last_name[:1] }}</span><div><strong>{{ c.first_name }} {{ c.last_name }}</strong><small>{{ c.email or ('Connected ' ~ c.connected_on if c.connected_on else 'LinkedIn connection' if c.url else c.source ~ ' connection') }}</small></div></a></td>
+          <td><div class="company-cell"><strong>{{ c.company or '—' }}</strong><small>{{ c.position or 'No role added' }}</small></div></td>
+          <td><span class="stage stage-{{ c.stage|lower }}"><i></i>{{ c.stage }}</span></td>
+          <td>{% if c.follow_up %}<span class="due-label {{ 'overdue' if c.follow_up < today and c.stage != 'Hired' else 'today' if c.follow_up == today and c.stage != 'Hired' }}">{{ icon('clock', 14) }}{{ 'Today' if c.follow_up == today else c.follow_up }}{% if c.follow_up < today and c.stage != 'Hired' %}<small>Overdue</small>{% endif %}</span>{% else %}<span class="muted">Not scheduled</span>{% endif %}</td>
+          <td>{% if c.url %}<a class="icon-button" href="{{ c.url }}" target="_blank" rel="noopener noreferrer" aria-label="Open {{ c.first_name }} {{ c.last_name }} on LinkedIn" title="Open LinkedIn profile">{{ icon('arrow', 16) }}</a>{% else %}<a class="icon-button" href="{{ url_for('index', person=c.id, view=view) }}" aria-label="Edit {{ c.first_name }} {{ c.last_name }}" title="Edit connection">{{ icon('plus', 16) }}</a>{% endif %}</td>
+        </tr>{% endfor %}
+        </tbody></table></div>
+        {% else %}
+        <div class="board">{% for s in stages %}<section class="board-column"><h3><span class="stage stage-{{ s|lower }}"><i></i>{{ s }}</span><span>{{ stage_counts[s] }}</span></h3>{% for c in contacts if c.stage == s %}<a class="board-card" href="{{ url_for('index', person=c.id, view=view, q=query, stage=stage, layout='board', page=page) }}"><span class="avatar color-{{ loop.index % 5 }}">{{ c.first_name[:1] }}{{ c.last_name[:1] }}</span><strong>{{ c.first_name }} {{ c.last_name }}</strong><p>{{ c.position or 'No role added' }}</p><small>{{ c.company or 'No company added' }}</small>{% if c.follow_up %}<div class="card-date {{ 'overdue' if c.follow_up <= today and c.stage != 'Hired' }}">{{ icon('clock', 13) }}{{ c.follow_up }}</div>{% endif %}</a>{% else %}<div class="empty-column">No connections on this page</div>{% endfor %}</section>{% endfor %}</div>
+        {% endif %}
+        <div class="panel-footer"><span>{{ offset + 1 }}–{{ offset + contacts|length }} of {{ filtered_count }} connections{% if query or stage %} matching your filters{% endif %}</span><nav class="pagination" aria-label="Results pages">{% if page > 1 %}<a href="{{ url_for('index', view=view, q=query, stage=stage, layout=layout, page=page-1) }}">Previous</a>{% endif %}{% if pages > 1 %}<span>{{ page }} / {{ pages }}</span>{% endif %}{% if page < pages %}<a href="{{ url_for('index', view=view, q=query, stage=stage, layout=layout, page=page+1) }}">Next</a>{% endif %}</nav></div>
+      {% elif has_contacts %}
+        <div class="empty-state compact"><div class="empty-icon">{{ icon('check' if view == 'followups' else 'search', 27) }}</div><h2>{{ 'You’re all caught up' if view == 'followups' and not query and not stage else 'No connections here yet' if view == 'archived' else 'No matching connections' }}</h2><p>{{ 'No follow-ups are due. Set a next step on a connection to see it here when it’s time.' if view == 'followups' else 'Try another search or a different recruiting stage.' if query or stage else 'Archived connections will appear here. You can restore them anytime.' }}</p>{% if query or stage %}<a class="button" href="{{ url_for('index', view=view, layout=layout) }}">Clear filters</a>{% endif %}</div>
+      {% else %}
+        <div class="empty-state"><div class="network-illustration"><span class="network-node node-one">{{ icon('people', 20) }}</span><span class="network-center">{{ icon('link', 30) }}</span><span class="network-node node-two">{{ icon('chat', 20) }}</span></div><p class="eyebrow">Good people. New possibilities.</p><h2>Your network, with a next step.</h2><p>Bring in your LinkedIn connections and turn familiar faces<br class="desktop-break"> into a thoughtful recruiting pipeline.</p><button class="button primary" data-open="import-dialog">{{ icon('upload', 17) }}Import LinkedIn connections</button><form action="/sample" method="post">{{ csrf() }}<button class="text-button sample-button">Or explore with sample connections {{ icon('arrow', 13) }}</button></form><div class="import-assurance">No LinkedIn login needed · Import your downloaded CSV</div></div>
+      {% endif %}
+    </section>
+    <footer class="page-footer"><span>Built for thoughtful recruiting.</span><span>Saved on this server, linked to this browser. <a href="/export">Export a backup</a>.</span></footer>
+  </main>
+</div>
+<dialog id="import-dialog" class="modal" {% if request.args.get('dialog') == 'import' %}data-auto-open{% endif %}>
+  <div class="dialog-heading"><div><div class="dialog-icon">{{ icon('upload', 24) }}</div><h2>Bring your network to Relay</h2><p>CSV or Apple Numbers. No LinkedIn login required.</p></div><button class="icon-button" data-close aria-label="Close import">{{ icon('close') }}</button></div>
+  <ol class="import-steps"><li><span>1</span><div><strong>Request your connections</strong><p>On LinkedIn, go to Settings → Data privacy → Get a copy of your data. Select <b>Connections</b> and request your archive.</p><a href="https://www.linkedin.com/mypreferences/d/download-my-data" target="_blank" rel="noopener noreferrer">Open LinkedIn data settings {{ icon('arrow', 12) }}</a></div></li><li><span>2</span><div><strong>Download and unzip the archive</strong><p>LinkedIn will email you when it’s ready. Find <b>Connections.csv</b> inside the downloaded archive.</p></div></li><li><span>3</span><div><strong>Choose your CSV below</strong><p>Names, roles, companies, and profile links come with it. Email addresses are included only when LinkedIn provides them.</p></div></li></ol>
+  <form action="/import" method="post" enctype="multipart/form-data" class="import-form">{{ csrf() }}<label class="file-label">Connections file<input type="file" name="file" accept=".csv,.numbers,text/csv" required><small>UTF-8 CSV or .numbers · up to 4 MB / 10,000 connections</small></label><div class="import-note">Already imported? Duplicates are skipped, and your existing notes and stages stay unchanged. Relay CSV backups work here, too.</div><button class="button primary full-width">{{ icon('upload', 16) }}Import connections</button></form>
+</dialog>
+<dialog id="add-dialog" class="modal" {% if request.args.get('dialog') == 'add' %}data-auto-open{% endif %}>
+  <div class="dialog-heading"><div><h2>Add a connection</h2><p>Start with a name. Add the next step when you’re ready.</p></div><button class="icon-button" data-close aria-label="Close add connection">{{ icon('close') }}</button></div>
+  <form class="contact-form" action="/contacts" method="post">{{ csrf() }}{{ person_fields() }}<div class="form-actions"><button type="button" class="button" data-close>Cancel</button><button class="button primary">Add connection</button></div></form>
+</dialog>
+{% if selected %}
+<div class="drawer-backdrop"></div>
+<section class="drawer" role="dialog" aria-modal="true" aria-labelledby="detail-title" tabindex="-1" data-drawer>
+  <div class="drawer-top"><span>Connection details</span><a class="icon-button" href="{{ url_for('index', view=view, q=query, stage=stage, layout=layout) }}" aria-label="Close connection details">{{ icon('close') }}</a></div>
+  <div class="drawer-profile"><span class="avatar large-avatar">{{ selected.first_name[:1] }}{{ selected.last_name[:1] }}</span><h2 id="detail-title">{{ selected.first_name }} {{ selected.last_name }}</h2><p>{{ selected.position or 'Add a role below' }}{% if selected.company %} at {{ selected.company }}{% endif %}</p>{% if selected.url %}<a href="{{ selected.url }}" target="_blank" rel="noopener noreferrer">View LinkedIn profile {{ icon('arrow', 13) }}</a>{% endif %}<small>{{ selected.source }}{% if selected.connected_on %} · Connected {{ selected.connected_on }}{% endif %}{% if selected.archived %} · Archived{% endif %}</small></div>
+  <form action="/contacts/{{ selected.id }}" method="post" class="contact-form drawer-form">{{ csrf() }}{{ person_fields(selected) }}<button class="button primary full-width">{{ icon('check', 16) }}Save changes</button></form>
+  <div class="drawer-bottom"><form action="/contacts/{{ selected.id }}/archive" method="post">{{ csrf() }}<button class="text-button">{{ icon('archive', 16) }}{{ 'Restore connection' if selected.archived else 'Archive connection' }}</button></form><p>{{ 'Move this person back to your connections.' if selected.archived else 'Not the right time? Archive without losing your notes.' }}</p></div>
+</section>
+{% endif %}
+{% endblock %}

@@ -1,0 +1,36 @@
+{% macro icon(name, size=20) -%}
+<svg width="{{ size }}" height="{{ size }}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+{% if name == 'people' %}<path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2m20 0v-2a4 4 0 0 0-3-3.87M15 3.13a4 4 0 0 1 0 7.75"/><circle cx="9" cy="7" r="4"/>
+{% elif name == 'clock' %}<circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/>
+{% elif name == 'archive' %}<path d="M4 7v13h16V7M3 3h18v4H3zm6 8h6"/>
+{% elif name == 'arrow' %}<path d="m14 3 7 0 0 7M21 3 11 13M10 3H3v18h18v-7"/>
+{% elif name == 'upload' %}<path d="M12 16V3m-5 5 5-5 5 5M4 16v5h16v-5"/>
+{% elif name == 'download' %}<path d="M12 3v13m-5-5 5 5 5-5M4 16v5h16v-5"/>
+{% elif name == 'search' %}<circle cx="10.5" cy="10.5" r="6.5"/><path d="m16 16 5 5"/>
+{% elif name == 'plus' %}<path d="M12 5v14M5 12h14"/>
+{% elif name == 'list' %}<path d="M8 6h13M8 12h13M8 18h13M3 6h.01M3 12h.01M3 18h.01"/>
+{% elif name == 'board' %}<rect x="3" y="4" width="7" height="16" rx="1"/><rect x="14" y="4" width="7" height="10" rx="1"/>
+{% elif name == 'check' %}<path d="m5 12 4 4L19 6"/>
+{% elif name == 'chat' %}<path d="M21 11a8 8 0 0 1-8 8H7l-5 3 2-6a8 8 0 1 1 17-5Z"/>
+{% elif name == 'close' %}<path d="m6 6 12 12M6 18 18 6"/>
+{% elif name == 'link' %}<path d="m10 13 4-4M8 16l-1 1a4 4 0 0 1-6-6l5-5a4 4 0 0 1 6 0m0 2 1-1a4 4 0 0 1 6 6l-5 5a4 4 0 0 1-6 0" transform="translate(2 1)"/>
+{% elif name == 'spark' %}<path d="m12 3 2.5 6.5L21 12l-6.5 2.5L12 21l-2.5-6.5L3 12l6.5-2.5z"/>
+{% endif %}</svg>
+{%- endmacro %}
+{% macro csrf() %}<input type="hidden" name="csrf" value="{{ session.csrf }}">{% endmacro %}
+{% macro person_fields(c=none) %}
+<div class="field-pair">
+  <label>First name<input name="first_name" autocomplete="given-name" maxlength="1000" value="{{ c.first_name if c else '' }}"></label>
+  <label>Last name<input name="last_name" autocomplete="family-name" maxlength="1000" value="{{ c.last_name if c else '' }}"></label>
+</div>
+<label>Headline / role<input name="position" placeholder="e.g. Senior software engineer" maxlength="1000" value="{{ c.position if c else '' }}"></label>
+<label>Company<input name="company" autocomplete="organization" maxlength="1000" value="{{ c.company if c else '' }}"></label>
+<label>Email <span class="optional">optional</span><input name="email" type="email" autocomplete="email" maxlength="1000" value="{{ c.email if c else '' }}"></label>
+<label>LinkedIn profile <span class="optional">optional</span><input name="url" type="url" placeholder="https://www.linkedin.com/in/…" maxlength="1000" value="{{ c.url if c else '' }}"></label>
+<input type="hidden" name="connected_on" value="{{ c.connected_on if c else '' }}">
+<div class="field-pair">
+  <label>Recruiting stage<select name="stage">{% for s in stages %}<option {% if c and c.stage == s %}selected{% endif %}>{{ s }}</option>{% endfor %}</select></label>
+  <label>Follow-up date<input name="follow_up" type="date" value="{{ c.follow_up if c else '' }}"></label>
+</div>
+<label>Notes<textarea name="notes" rows="5" maxlength="20000" placeholder="Conversations, interests, and your next step…">{{ c.notes if c else '' }}</textarea></label>
+{% endmacro %}

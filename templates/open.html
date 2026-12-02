@@ -1,0 +1,3 @@
+{% extends 'base.html' %}
+{% from 'macros.html' import csrf %}
+{% block body %}<main id="main" class="error-page"><h1>Your network is ready.</h1><p>Your connections have been privately imported into Relay.<br>Open the workspace to link it to this browser.<br>Any connections already added in this browser will be kept alongside your imported network.</p><form method="post">{{ csrf() }}<button class="button primary">Open my workspace</button></form><p>This one-use access link expires in seven days. Keep it private.<br>After opening, use the normal Relay app link in this browser.</p></main>{% endblock %}
