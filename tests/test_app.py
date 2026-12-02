@@ -154,3 +154,63 @@ def test_validation_xss_and_large_file(client, app):
     assert b'&lt;script&gt;' in response.data
     app.config["MAX_CONTENT_LENGTH"] = 1024
     assert post(client, "/import", {"file": (io.BytesIO(b"x" * 2000), "large.csv")}).status_code == 413
+
+
+def test_numbers_import_with_synthetic_document(client, app, tmp_path):
+    from numbers_parser import Document
+
+    document = Document()
+    table = document.sheets[0].tables[0]
+    for col, value in enumerate(("First Name", "Last Name", "URL", "Company", "Position")):
+        table.write(0, col, value)
+    for col, value in enumerate(("Synthetic", "Contact", "https://www.linkedin.com/in/synthetic", "Example", "Engineer")):
+        table.write(1, col, value)
+    path = tmp_path / "synthetic.numbers"
+    document.save(str(path))
+    response = post(client, "/import", {"file": (io.BytesIO(path.read_bytes()), "synthetic.numbers")})
+    assert b"Imported 1 connection." in response.data
+    assert records(app)[0]["first_name"] == "Synthetic"
+
+
+def test_invalid_numbers_is_friendly(client, app):
+    response = post(client, "/import", {"file": (io.BytesIO(b"not numbers"), "bad.numbers")})
+    assert response.status_code == 200
+    assert b'notice error' in response.data
+    assert records(app) == []
+
+
+def test_pagination_covers_all_contacts(client, app):
+    lines = ["First Name,Last Name,Company"] + [f"Person{i:03},Example,Acme" for i in range(125)]
+    post(client, "/import", {"file": (io.BytesIO("\n".join(lines).encode()), "synthetic.csv")})
+    first = client.get("/").data
+    second = client.get("/?page=2").data
+    third = client.get("/?page=3").data
+    assert b"1\xe2\x80\x9350 of 125 connections" in first
+    assert b"51\xe2\x80\x93100 of 125 connections" in second
+    assert b"101\xe2\x80\x93125 of 125 connections" in third
+    assert b"Person000" in first and b"Person000" not in second
+    assert b"Person124" in third
+    assert client.get("/?page=invalid").status_code == 200
+    assert b"1\xe2\x80\x9360 of 125 connections" in client.get("/?layout=board").data
+
+
+def test_private_preparation_and_one_use_activation(app, tmp_path):
+    source = tmp_path / "synthetic.csv"
+    source.write_text("First Name,Last Name\nPrepared,Contact\nPrepared,Contact\n")
+    output = tmp_path / "private-access.md"
+    result = app.test_cli_runner().invoke(args=["prepare", str(source), "--base-url", "https://relay.example", "--output", str(output)])
+    assert result.exit_code == 0, result.output
+    assert "Prepared 1 connections" in result.output
+    import re
+    link = re.search(r'https://relay.example(/open/[^)]+)', output.read_text()).group(1)
+    assert link not in result.output
+    owner = app.test_client()
+    assert b"Prepared Contact" not in owner.get("/").data
+    assert b"Open my workspace" in owner.get(link).data
+    # GETs (including scanners) do not consume the link.
+    assert owner.get(link).status_code == 200
+    assert b"Prepared Contact" in post(owner, link).data
+    other = app.test_client()
+    assert other.get(link).status_code == 404
+    assert b"Prepared Contact" not in other.get("/").data
+    assert owner.get("/").status_code == 200

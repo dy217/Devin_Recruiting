@@ -6,11 +6,14 @@ import io
 import os
 import secrets
 import sqlite3
+import tempfile
 import uuid
+import zipfile
 from datetime import date, timedelta
 from pathlib import Path
 from urllib.parse import urlparse
 
+import click
 from flask import (
     Flask, abort, flash, g, make_response, redirect, render_template,
     request, session, url_for,
@@ -111,12 +114,47 @@ def read_connections(raw):
     return contacts, skipped
 
 
+def read_numbers(raw):
+    """Convert a bounded Numbers archive to the same CSV import pipeline."""
+    from numbers_parser import Document
+
+    try:
+        with zipfile.ZipFile(io.BytesIO(raw)) as archive:
+            if (len(archive.infolist()) > 3000
+                    or sum(item.file_size for item in archive.infolist()) > 64 * 1024 * 1024):
+                raise ValueError("This Numbers document is too large. Export its connections table as CSV instead.")
+    except zipfile.BadZipFile:
+        raise ValueError("This Numbers file couldn't be opened. Export it as CSV in Numbers and try again.") from None
+    try:
+        with tempfile.TemporaryDirectory(prefix="relay-import-") as folder:
+            path = Path(folder) / "connections.numbers"
+            path.write_bytes(raw)
+            document = Document(str(path))
+            for sheet in document.sheets:
+                for table in sheet.tables:
+                    if table.num_rows > 10030 or table.num_cols > 100:
+                        continue
+                    rows = table.rows(values_only=True)
+                    if any("first name" in [str(v).strip().lower() for v in row]
+                           and "last name" in [str(v).strip().lower() for v in row] for row in rows[:30]):
+                        output = io.StringIO(newline="")
+                        writer = csv.writer(output)
+                        for row in rows:
+                            writer.writerow([v.isoformat()[:10] if isinstance(v, date) else v for v in row])
+                        return read_connections(output.getvalue().encode("utf-8"))
+    except ValueError:
+        raise
+    except Exception:
+        raise ValueError("This Numbers file couldn't be read. In Numbers, use File → Export To → CSV and try again.") from None
+    raise ValueError("No connections table found. Include First Name and Last Name columns, with up to 10,000 connections.")
+
+
 def create_app(test_config=None):
     app = Flask(__name__)
     data_dir = Path(os.environ.get("RELAY_DATA_DIR", str(Path.home() / ".local/share/relay")))
     if test_config:
         data_dir = Path(test_config.get("DATA_DIR", data_dir))
-    data_dir.mkdir(parents=True, exist_ok=True)
+    data_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
     key_file = data_dir / "session.key"
     try:
         fd = os.open(key_file, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
@@ -128,7 +166,8 @@ def create_app(test_config=None):
     app.config.update(
         SECRET_KEY=key_file.read_text(), DATABASE=str(data_dir / "relay.sqlite3"),
         MAX_CONTENT_LENGTH=4 * 1024 * 1024, SESSION_COOKIE_HTTPONLY=True,
-        SESSION_COOKIE_SAMESITE="Lax", PERMANENT_SESSION_LIFETIME=timedelta(days=365),
+        SESSION_COOKIE_SAMESITE="None" if os.environ.get("RELAY_SECURE_COOKIE", "0") == "1" else "Lax",
+        PERMANENT_SESSION_LIFETIME=timedelta(days=365),
         SESSION_COOKIE_SECURE=os.environ.get("RELAY_SECURE_COOKIE", "0") == "1",
     )
     if test_config:
@@ -161,6 +200,10 @@ def create_app(test_config=None):
                 updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
             );
             CREATE INDEX IF NOT EXISTS contacts_workspace ON contacts(workspace);
+            CREATE TABLE IF NOT EXISTS workspace_invites (
+                token_hash TEXT PRIMARY KEY, workspace TEXT NOT NULL,
+                expires_on TEXT NOT NULL
+            );
         """)
 
     @app.before_request
@@ -207,6 +250,63 @@ def create_app(test_config=None):
         rows = db().execute("SELECT * FROM contacts WHERE workspace=?", (g.workspace,)).fetchall()
         return {key for row in rows for key in identity_keys(row)}
 
+    @app.cli.command("prepare")
+    @click.argument("source", type=click.Path(exists=True, dir_okay=False))
+    @click.option("--base-url", required=True, help="The deployed HTTPS App URL.")
+    @click.option("--output", required=True, type=click.Path(), help="Private file outside Git for the one-use access link.")
+    def prepare(source, base_url, output):
+        """Privately preload a workspace and write its one-use activation link."""
+        raw = Path(source).read_bytes()
+        if len(raw) > app.config["MAX_CONTENT_LENGTH"]:
+            raise click.ClickException("File is larger than 4 MB.")
+        try:
+            contacts, skipped = read_numbers(raw) if source.lower().endswith(".numbers") else read_connections(raw)
+        except ValueError as error:
+            raise click.ClickException(str(error)) from None
+        workspace_secret = secrets.token_hex(32)
+        token = secrets.token_urlsafe(32)
+        g.workspace = hashlib.sha256(workspace_secret.encode()).hexdigest()
+        keys = set()
+        imported = 0
+        for contact in contacts:
+            contact_keys = identity_keys(contact)
+            if keys & contact_keys:
+                continue
+            insert(contact, "LinkedIn import")
+            keys.update(contact_keys)
+            imported += 1
+        db().execute("INSERT INTO workspace_invites VALUES (?,?,?)", (
+            hashlib.sha256(token.encode()).hexdigest(), workspace_secret,
+            (date.today() + timedelta(days=7)).isoformat()))
+        destination = Path(output).expanduser()
+        # Never print the capability link to logs or commit it to the repository.
+        fd = os.open(destination, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, "w") as file:
+            file.write(f"# Your Relay recruiting workspace\n\n[Open your prepared workspace]({base_url.rstrip('/')}/open/{token})\n\n")
+            file.write(f"{imported:,} connections are ready. Click **Open my workspace** to link them to your browser. This private, one-use link expires in seven days; do not forward it.\n\n")
+            file.write("After activation, use the normal Relay app link in the same browser. Export a backup before clearing cookies or changing browsers.\n")
+        db().commit()
+        click.echo(f"Prepared {imported} connections; {len(contacts) - imported} duplicates and {skipped} invalid rows skipped. Access link written to the private output file.")
+
+    @app.route("/open/<token>", methods=["GET", "POST"])
+    def open_workspace(token):
+        token_hash = hashlib.sha256(token.encode()).hexdigest()
+        invite = db().execute("SELECT * FROM workspace_invites WHERE token_hash=? AND expires_on>=?",
+                              (token_hash, date.today().isoformat())).fetchone()
+        if not invite:
+            return render_template("error.html", message="This private access link has expired or was already used. If you activated it, open Relay in the same browser."), 404
+        if request.method == "GET":
+            return render_template("open.html")
+        # Consume atomically, so a link can never claim two browsers concurrently.
+        result = db().execute("DELETE FROM workspace_invites WHERE token_hash=?", (token_hash,))
+        if result.rowcount != 1:
+            abort(400, "This workspace has already been opened.")
+        db().commit()
+        session["workspace"] = invite["workspace"]
+        session["csrf"] = secrets.token_hex(32)
+        flash("Your imported connections are ready. Welcome to your workspace.", "success")
+        return redirect(url_for("index"))
+
     @app.get("/")
     def index():
         all_contacts = db().execute("SELECT * FROM contacts WHERE workspace=? ORDER BY updated_at DESC, first_name, last_name",
@@ -232,9 +332,21 @@ def create_app(test_config=None):
             contacts = [c for c in contacts if c["stage"] == stage]
         else:
             stage = ""
+        filtered_count = len(contacts)
+        stage_counts = {s: sum(c["stage"] == s for c in contacts) for s in STAGES}
+        per_page = 60 if layout == "board" else 50
+        pages = max(1, (filtered_count + per_page - 1) // per_page)
+        try:
+            page = max(1, min(int(request.args.get("page", "1")), pages))
+        except ValueError:
+            page = 1
+        offset = (page - 1) * per_page
+        contacts = contacts[offset:offset + per_page]
         selected = get_contact(request.args["person"]) if request.args.get("person") else None
         return render_template("index.html", contacts=contacts, selected=selected, stages=STAGES,
                                view=view, query=query, stage=stage, layout=layout, today=today,
+                               filtered_count=filtered_count, stage_counts=stage_counts,
+                               page=page, pages=pages, offset=offset,
                                total=len(active), due_count=sum(due(c) for c in active),
                                conversations=sum(c["stage"] in STAGES[1:5] for c in active),
                                hired=sum(c["stage"] == "Hired" for c in active),
@@ -284,7 +396,8 @@ def create_app(test_config=None):
         try:
             if not file or not file.filename:
                 raise ValueError("Choose a Connections.csv file to import.")
-            contacts, skipped = read_connections(file.read())
+            raw = file.read()
+            contacts, skipped = read_numbers(raw) if file.filename.lower().endswith(".numbers") else read_connections(raw)
         except ValueError as error:
             flash(str(error), "error")
             return redirect(url_for("index", dialog="import"))

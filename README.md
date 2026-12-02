@@ -3,7 +3,7 @@
 This is for new use cases for Recruiting via Devin Bot.
 
 A focused personal recruiting workspace for the connections you already know.
-Import LinkedIn's connections CSV, search your network, track six recruiting
+Import LinkedIn's connections CSV or Apple Numbers file, search your network, track six recruiting
 stages, save notes, and schedule follow-ups. List and pipeline board views share
 the same records. Includes fictional sample data to try without an export.
 
@@ -28,7 +28,7 @@ There are no pre-commit hooks in this repository.
 3. When LinkedIn emails you, download and unzip it.
 4. In Relay, click **Import connections** and select **Connections.csv**.
 
-The importer accepts LinkedIn's preamble, UTF-8 BOM, quoted commas, and multiline
+The importer accepts Apple Numbers files, LinkedIn's preamble, UTF-8 BOM, quoted commas, and multiline
 fields. It imports names, profile URLs, email (when available), company, role,
 and connected date. Limits: 4 MB per request and 10,000 data rows. Invalid rows
 are skipped with a count. Duplicate URLs or emails are skipped; when both are
@@ -40,7 +40,8 @@ asks for your LinkedIn credentials.
 
 - SQLite and the persistent session signing key live in `~/.local/share/relay`,
   outside the repository. Set `RELAY_DATA_DIR` to use a different durable folder.
-- A signed, HttpOnly, SameSite=Lax cookie identifies this browser's workspace.
+- A signed, HttpOnly cookie identifies this browser's workspace (SameSite=Lax for
+  local HTTP; Secure + SameSite=None for authenticated HTTPS app embeds).
   Different browsers get separate workspaces. This is not a multi-device account
   or a full authentication system. Keep the hosted app behind Devin's sign-in
   proxy; do not expose it on the public internet as an authenticated SaaS.
@@ -69,6 +70,18 @@ Serve behind an HTTPS authenticating proxy. A Devin App deployment is managed by
 its Devin session: visits wake a sleeping session, but archiving/ending the
 managing session (or its parent) takes the app offline.
 
+To privately prepare an owner's workspace from a supplied file, run:
+
+```sh
+.venv/bin/flask --app app:create_app prepare /private/path/Connections.numbers \
+  --base-url https://your-app-url --output /private/path/relay-access.md
+```
+
+Deliver that private access document only to the owner. The one-use link expires
+in seven days and requires a confirmation POST, so link scanners cannot consume
+it. It is never printed to server logs by the preparation command. Never commit
+the source file, database, or access document. All test fixtures are synthetic.
+
 ## Design
 
 No existing brand assets were available in this empty repository. Relay uses
@@ -76,4 +89,3 @@ the workbench layout, neutral surfaces, blue primary actions, a custom network
 icon, and locally hosted Inter (SIL Open Font License included in `static/`).
 The responsive interface works on mobile and desktop, with keyboard-accessible
 dialogs, visible focus states, and a focus-trapped connection editor.
-||||||| 87daccc
