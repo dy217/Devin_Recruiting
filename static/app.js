@@ -8,6 +8,31 @@ document.querySelectorAll('[data-auto-open]').forEach(dialog => dialog.showModal
 document.querySelectorAll('[data-submit]').forEach(select => {
   select.addEventListener('change', () => select.form.requestSubmit());
 });
+const bulkMove = document.querySelector('#bulk-move');
+if (bulkMove) {
+  const rows = [...document.querySelectorAll('[form="bulk-move"]')];
+  const selectPage = document.querySelector('[data-select-page]');
+  const status = bulkMove.querySelector('[data-selection-count]');
+  const stage = bulkMove.elements.target_stage;
+  const move = bulkMove.querySelector('button');
+  const syncSelection = () => {
+    const count = rows.filter(row => row.checked).length;
+    selectPage.checked = count === rows.length;
+    selectPage.indeterminate = count > 0 && count < rows.length;
+    status.textContent = `${count} selected`;
+    move.disabled = count === 0 || !stage.value;
+  };
+  selectPage.hidden = false;
+  status.hidden = false;
+  selectPage.addEventListener('change', () => {
+    rows.forEach(row => { row.checked = selectPage.checked; });
+    syncSelection();
+  });
+  rows.forEach(row => row.addEventListener('change', syncSelection));
+  stage.addEventListener('change', syncSelection);
+  window.addEventListener('pageshow', syncSelection);
+  syncSelection();
+}
 const drawer = document.querySelector('[data-drawer]');
 if (drawer) {
   const close = drawer.querySelector('[aria-label="Close connection details"]');

@@ -18,13 +18,35 @@
 {% endif %}</svg>
 {%- endmacro %}
 {% macro csrf() %}<input type="hidden" name="csrf" value="{{ session.csrf }}">{% endmacro %}
+{% macro editable_text(name, value='', autocomplete='', placeholder='') -%}
+  {% if '\n' in value or '\r' in value -%}
+    <textarea name="{{ name }}" rows="2" maxlength="1000" {% if autocomplete %}autocomplete="{{ autocomplete }}"{% endif %}>{{ value }}</textarea>
+  {%- else -%}
+    <input name="{{ name }}" maxlength="1000" value="{{ value }}" {% if autocomplete %}autocomplete="{{ autocomplete }}"{% endif %} {% if placeholder %}placeholder="{{ placeholder }}"{% endif %}>
+  {%- endif %}
+{%- endmacro %}
+{% macro result_pages(jump=false) %}
+<div class="results-bar">
+  <span>{{ offset + 1 }}–{{ offset + contacts|length }} of {{ filtered_count }} connections{% if query or stage %} matching your filters{% endif %}</span>
+  {% if pages > 1 %}<nav class="pagination" aria-label="{{ 'Results pages' if jump else 'Results pages (bottom)' }}">
+    {% if page > 1 %}<a href="{{ url_for('index', view=view, q=query, stage=stage, layout=layout, page=page-1) }}">Previous</a>{% endif %}
+    {% if jump %}
+      <form class="page-jump" method="get" action="{{ url_for('index') }}">
+        <input type="hidden" name="view" value="{{ view }}"><input type="hidden" name="q" value="{{ query }}"><input type="hidden" name="stage" value="{{ stage }}"><input type="hidden" name="layout" value="{{ layout }}">
+        <label>Page <input type="number" name="page" min="1" max="{{ pages }}" value="{{ page }}" required></label><span>of {{ pages }}</span><button class="button" aria-label="Go to page">Go</button>
+      </form>
+    {% else %}<span>Page {{ page }} of {{ pages }}</span>{% endif %}
+    {% if page < pages %}<a href="{{ url_for('index', view=view, q=query, stage=stage, layout=layout, page=page+1) }}">Next</a>{% endif %}
+  </nav>{% endif %}
+</div>
+{% endmacro %}
 {% macro person_fields(c=none) %}
 <div class="field-pair">
-  <label>First name<input name="first_name" autocomplete="given-name" maxlength="1000" value="{{ c.first_name if c else '' }}"></label>
-  <label>Last name<input name="last_name" autocomplete="family-name" maxlength="1000" value="{{ c.last_name if c else '' }}"></label>
+  <label>First name{{ editable_text('first_name', c.first_name if c else '', autocomplete='given-name') }}</label>
+  <label>Last name{{ editable_text('last_name', c.last_name if c else '', autocomplete='family-name') }}</label>
 </div>
-<label>Headline / role<input name="position" placeholder="e.g. Senior software engineer" maxlength="1000" value="{{ c.position if c else '' }}"></label>
-<label>Company<input name="company" autocomplete="organization" maxlength="1000" value="{{ c.company if c else '' }}"></label>
+<label>Headline / role{{ editable_text('position', c.position if c else '', placeholder='e.g. Senior software engineer') }}</label>
+<label>Company{{ editable_text('company', c.company if c else '', autocomplete='organization') }}</label>
 <label>Email <span class="optional">optional</span><input name="email" type="email" autocomplete="email" maxlength="1000" value="{{ c.email if c else '' }}"></label>
 <label>LinkedIn profile <span class="optional">optional</span><input name="url" type="url" placeholder="https://www.linkedin.com/in/…" maxlength="1000" value="{{ c.url if c else '' }}"></label>
 <input type="hidden" name="connected_on" value="{{ c.connected_on if c else '' }}">
