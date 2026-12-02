@@ -49,7 +49,7 @@ def clean_contact(values, *, url_limit=CONTACT_FIELD_LIMIT):
         raise ValueError("Add a first or last name.")
     field_limits = {"notes": 20000, "url": url_limit}
     for key, value in result.items():
-        if len(value) > field_limits.get(key, CONTACT_FIELD_LIMIT):
+        if len(normalize_line_endings(value)) > field_limits.get(key, CONTACT_FIELD_LIMIT):
             raise ValueError(f"{key.replace('_', ' ').capitalize()} is too long.")
     result["url"] = profile_url(result["url"])
     result["email"] = result["email"].lower()

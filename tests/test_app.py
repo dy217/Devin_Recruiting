@@ -520,6 +520,20 @@ def test_drawer_stage_edit_preserves_multiline_fields_and_results_context(client
     assert all(updated[field] == contact[field] for field in ("position", "company", "notes"))
 
 
+def test_stage_edit_accepts_multiline_fields_at_character_limit(client, app):
+    notes = "N" * 9999 + "\n" + "N" * 10000
+    position = "A" * 499 + "\n" + "B" * 500
+    post(client, "/contacts", {"first_name": "Test", "notes": notes, "position": position})
+    contact = records(app)[0]
+    path = f'/contacts/{contact["id"]}'
+    form = {**contact, "stage": "Contacted", "notes": notes.replace("\n", "\r\n"),
+            "position": position.replace("\n", "\r\n")}
+    assert b"Notes is too long." in post(client, path, {**form, "notes": form["notes"] + "N", "position": position}).data
+    assert b"Changes saved." in post(client, path, form).data
+    updated = records(app)[0]
+    assert (updated["stage"], updated["notes"], updated["position"]) == ("Contacted", notes, position)
+
+
 def test_private_preparation_and_one_use_activation(app, tmp_path):
     source = tmp_path / "synthetic.csv"
     source.write_text("First Name,Last Name\nPrepared,Contact\nPrepared,Contact\n")
