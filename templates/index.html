@@ -1,6 +1,8 @@
 {% extends 'base.html' %}
 {% from 'macros.html' import icon, csrf, person_fields with context %}
 {% block body %}
+{% set messages = get_flashed_messages(with_categories=true) %}
+{% set import_open = request.args.get('dialog') == 'import' %}
 <aside class="sidebar">
   <a class="brand" href="/"><img src="{{ url_for('static', filename='icon-192.png') }}" alt="" width="32" height="32">Relay<span>recruiting</span></a>
   <div class="workspace-label"><span class="workspace-mark">D</span><div>Personal workspace<small>Your recruiting network</small></div></div>
@@ -19,7 +21,7 @@
   <header class="topbar"><div><span class="mobile-brand">Relay <span>/</span></span>Workspace <span class="breadcrumb">/</span> <strong>{{ 'Follow-ups' if view == 'followups' else 'Archive' if view == 'archived' else 'Connections' }}</strong></div><span class="private-label"><span></span>Private workspace</span></header>
   <main id="main">
     <nav class="mobile-nav" aria-label="Mobile workspace"><a href="/">Connections</a><a href="/?view=followups">Follow-ups{% if due_count %} ({{ due_count }}){% endif %}</a><a href="/?view=archived">Archive</a></nav>
-    {% with messages = get_flashed_messages(with_categories=true) %}{% for category, message in messages %}<div class="notice {{ category }}" role="status">{{ icon('check' if category == 'success' else 'clock', 18) }}<span>{{ message }}</span></div>{% endfor %}{% endwith %}
+    {% for category, message in messages if not import_open or category != 'error' %}<div class="notice {{ category }}" role="status">{{ icon('check' if category == 'success' else 'clock', 18) }}<span>{{ message }}</span></div>{% endfor %}
     <section class="page-heading">
       <div><p class="eyebrow">Your recruiting network</p><h1>{{ 'Follow-ups' if view == 'followups' else 'Archive' if view == 'archived' else 'Connections' }}</h1><p>{{ 'A little follow-through goes a long way. Here’s who’s due.' if view == 'followups' else 'Relationships on pause. Restore a connection whenever you’re ready.' if view == 'archived' else 'Good opportunities start with people you already know.' }}</p></div>
       <div class="heading-actions"><a class="button" href="{{ url_for('export_contacts') }}">{{ icon('download', 16) }}<span>Export</span></a><button class="button primary" data-open="import-dialog">{{ icon('upload', 16) }}Import connections</button></div>
@@ -66,10 +68,11 @@
     <footer class="page-footer"><span>Built for thoughtful recruiting.</span><span>Saved on this server, linked to this browser. <a href="/export">Export a backup</a>.</span></footer>
   </main>
 </div>
-<dialog id="import-dialog" class="modal" {% if request.args.get('dialog') == 'import' %}data-auto-open{% endif %}>
-  <div class="dialog-heading"><div><div class="dialog-icon">{{ icon('upload', 24) }}</div><h2>Bring your network to Relay</h2><p>CSV or Apple Numbers. No LinkedIn login required.</p></div><button class="icon-button" data-close aria-label="Close import">{{ icon('close') }}</button></div>
-  <ol class="import-steps"><li><span>1</span><div><strong>Request your connections</strong><p>On LinkedIn, go to Settings → Data privacy → Get a copy of your data. Select <b>Connections</b> and request your archive.</p><a href="https://www.linkedin.com/mypreferences/d/download-my-data" target="_blank" rel="noopener noreferrer">Open LinkedIn data settings {{ icon('arrow', 12) }}</a></div></li><li><span>2</span><div><strong>Download and unzip the archive</strong><p>LinkedIn will email you when it’s ready. Find <b>Connections.csv</b> inside the downloaded archive.</p></div></li><li><span>3</span><div><strong>Choose your CSV below</strong><p>Names, roles, companies, and profile links come with it. Email addresses are included only when LinkedIn provides them.</p></div></li></ol>
-  <form action="/import" method="post" enctype="multipart/form-data" class="import-form">{{ csrf() }}<label class="file-label">Connections file<input type="file" name="file" accept=".csv,.numbers,text/csv" required><small>UTF-8 CSV or .numbers · up to 4 MB / 10,000 connections</small></label><div class="import-note">Already imported? Duplicates are skipped, and your existing notes and stages stay unchanged. Relay CSV backups work here, too.</div><button class="button primary full-width">{{ icon('upload', 16) }}Import connections</button></form>
+<dialog id="import-dialog" class="modal" aria-labelledby="import-title" {% if import_open %}data-auto-open{% endif %}>
+  <div class="dialog-heading"><div><div class="dialog-icon">{{ icon('upload', 24) }}</div><h2 id="import-title">Bring your network to Relay</h2><p>CSV or Apple Numbers. No LinkedIn login required.</p></div><button class="icon-button" data-close aria-label="Close import">{{ icon('close') }}</button></div>
+  {% if import_open %}{% for category, message in messages if category == 'error' %}<div class="notice error" role="alert">{{ icon('clock', 18) }}<span>{{ message }}</span></div>{% endfor %}{% endif %}
+  <ol class="import-steps"><li><span>1</span><div><strong>Request your connections</strong><p>On LinkedIn, go to Settings → Data privacy → Get a copy of your data. Select <b>Connections</b> and request your archive.</p><a href="https://www.linkedin.com/mypreferences/d/download-my-data" target="_blank" rel="noopener noreferrer">Open LinkedIn data settings {{ icon('arrow', 12) }}</a></div></li><li><span>2</span><div><strong>Download and unzip the archive</strong><p>LinkedIn will email you when it’s ready. Find <b>Connections.csv</b> inside the downloaded archive.</p></div></li><li><span>3</span><div><strong>Choose your connections file</strong><p>Use <b>Connections.csv</b>, a CSV exported from Numbers, or the <b>.numbers</b> file itself. Email addresses are included only when LinkedIn provides them.</p></div></li></ol>
+  <form action="/import" method="post" enctype="multipart/form-data" class="import-form">{{ csrf() }}<label class="file-label">Connections file<input type="file" name="file" accept=".csv,.numbers,text/csv" required><small>UTF-8 CSV or .numbers · up to 4 MB / 10,000 connections</small></label><div class="import-note">A fresh export adds new people and refreshes matching profiles without changing notes, stages, or follow-ups. Relay backups only add missing contacts.</div><button class="button primary full-width">{{ icon('upload', 16) }}Import connections</button></form>
 </dialog>
 <dialog id="add-dialog" class="modal" {% if request.args.get('dialog') == 'add' %}data-auto-open{% endif %}>
   <div class="dialog-heading"><div><h2>Add a connection</h2><p>Start with a name. Add the next step when you’re ready.</p></div><button class="icon-button" data-close aria-label="Close add connection">{{ icon('close') }}</button></div>
