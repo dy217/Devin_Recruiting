@@ -3,6 +3,7 @@ import io
 import json
 import sqlite3
 from datetime import date, timedelta
+from urllib.parse import parse_qs, urlsplit
 
 import pytest
 
@@ -458,6 +459,65 @@ def test_pagination_covers_all_contacts(client, app):
     assert b"Person124" in third
     assert client.get("/?page=invalid").status_code == 200
     assert b"1\xe2\x80\x9360 of 125 connections" in client.get("/?layout=board").data
+
+
+def test_search_across_large_workspace_keeps_unicode_and_stage_counts(client, app):
+    lines = ["First Name,Last Name,Company,Stage,Notes"]
+    lines += [f"Person{i:04},Example,Acme,Prospect," for i in range(4500)]
+    lines += ["Straße,Example,Acme,Screening,Ask about 100% remote",
+              "Björn,Example,Acme,Contacted,Ask about 100% remote"]
+    post(client, "/import", {"file": (io.BytesIO("\n".join(lines).encode()), "synthetic.csv")})
+    assert b"Page 90 of 91" in client.get("/?page=90").data
+    result = client.get("/", query_string={"q": "100% REMOTE", "stage": "Screening"}).data
+    assert "Straße Example".encode() in result and "Björn Example".encode() not in result
+    assert b"Contacted (1)" in result and b"Screening (1)" in result
+    assert "Straße Example".encode() in client.get("/?q=STRASSE").data
+
+
+def test_bulk_stage_move_updates_only_active_selected_workspace_contacts(client, app):
+    post(client, "/contacts", {"first_name": "Selected", "notes": "Keep\nthese notes", "follow_up": "2026-12-01"})
+    post(client, "/contacts", {"first_name": "Also selected"})
+    post(client, "/contacts", {"first_name": "Unselected"})
+    post(client, "/contacts", {"first_name": "Archived"})
+    other = app.test_client()
+    other.get("/")
+    post(other, "/contacts", {"first_name": "Other workspace"})
+    ids = {row["first_name"]: row["id"] for row in records(app)}
+    post(client, f'/contacts/{ids["Archived"]}/archive')
+    path = "/contacts/stage?view=all&q=selected&stage=Prospect&layout=list&page=2"
+    data = {"contact_id": [ids[name] for name in ("Selected", "Also selected", "Archived", "Other workspace")]}
+    assert client.post(path, data={**data, "target_stage": "Screening"}).status_code == 400
+    assert b"choose a stage" in post(client, path, {**data, "target_stage": "bogus"}).data
+    response = post(client, path, {**data, "target_stage": "Screening"}, follow_redirects=False)
+    assert parse_qs(urlsplit(response.location).query) == {
+        "view": ["all"], "q": ["selected"], "stage": ["Prospect"], "layout": ["list"], "page": ["2"],
+    }
+    assert b"Moved 2 connections to Screening." in client.get(response.location).data
+    rows = {row["first_name"]: row for row in records(app)}
+    assert rows["Selected"]["stage"] == rows["Also selected"]["stage"] == "Screening"
+    assert rows["Selected"]["notes"] == "Keep\nthese notes"
+    assert rows["Selected"]["follow_up"] == "2026-12-01"
+    assert all(rows[name]["stage"] == "Prospect" for name in ("Unselected", "Archived", "Other workspace"))
+
+
+def test_drawer_stage_edit_preserves_multiline_fields_and_results_context(client, app):
+    post(client, "/contacts", {"first_name": "Test", "company": "Acme\nLab",
+                               "position": "Engineer\nPlatform", "notes": "One\nTwo"})
+    contact = records(app)[0]
+    context = "view=all&q=acme&stage=Prospect&layout=board&page=1"
+    detail = client.get(f'/?person={contact["id"]}&{context}').data
+    assert b'<textarea name="position"' in detail and b"Engineer\nPlatform</textarea>" in detail
+    assert b'<textarea name="company"' in detail and b"Acme\nLab</textarea>" in detail
+    response = post(client, f'/contacts/{contact["id"]}?{context}', {
+        **contact, "stage": "Contacted", "company": "Acme\r\nLab",
+        "position": "Engineer\r\nPlatform", "notes": "One\r\nTwo",
+    }, follow_redirects=False)
+    assert parse_qs(urlsplit(response.location).query) == {
+        **parse_qs(context), "person": [contact["id"]],
+    }
+    updated = records(app)[0]
+    assert updated["stage"] == "Contacted"
+    assert all(updated[field] == contact[field] for field in ("position", "company", "notes"))
 
 
 def test_private_preparation_and_one_use_activation(app, tmp_path):

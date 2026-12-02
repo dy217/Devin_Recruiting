@@ -66,6 +66,10 @@ def clean_contact(values, *, url_limit=CONTACT_FIELD_LIMIT):
     return result
 
 
+def normalize_line_endings(value):
+    return value.replace("\r\n", "\n").replace("\r", "\n")
+
+
 def identity_keys(contact):
     keys = set()
     if contact["url"]:
@@ -217,6 +221,7 @@ def create_app(test_config=None):
         if "db" not in g:
             g.db = sqlite3.connect(app.config["DATABASE"], timeout=15)
             g.db.row_factory = sqlite3.Row
+            g.db.create_function("casefold", 1, str.casefold, deterministic=True)
             g.db.execute("PRAGMA journal_mode=WAL")
         return g.db
 
@@ -240,6 +245,8 @@ def create_app(test_config=None):
                 updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
             );
             CREATE INDEX IF NOT EXISTS contacts_workspace ON contacts(workspace);
+            CREATE INDEX IF NOT EXISTS contacts_list_order
+                ON contacts(workspace, archived, updated_at DESC, first_name, last_name, id);
             CREATE TABLE IF NOT EXISTS workspace_invites (
                 token_hash TEXT PRIMARY KEY, workspace TEXT NOT NULL,
                 expires_on TEXT NOT NULL
@@ -355,51 +362,67 @@ def create_app(test_config=None):
         flash("Your imported connections are ready. Welcome to your workspace.", "success")
         return redirect(url_for("index"))
 
-    @app.get("/")
-    def index():
-        all_contacts = db().execute("SELECT * FROM contacts WHERE workspace=? ORDER BY updated_at DESC, first_name, last_name",
-                                    (g.workspace,)).fetchall()
-        today = date.today().isoformat()
-        view = request.args.get("view", "all")
+    def list_state(params):
+        view = params.get("view", "all")
         if view not in ("all", "followups", "archived"):
             view = "all"
-        query = request.args.get("q", "").strip()
-        stage = request.args.get("stage", "")
-        layout = "board" if request.args.get("layout") == "board" else "list"
-        active = [c for c in all_contacts if not c["archived"]]
-        due = lambda c: bool(c["follow_up"] and c["follow_up"] <= today and c["stage"] != "Hired")
-        contacts = [c for c in all_contacts if bool(c["archived"]) == (view == "archived")]
-        if view == "followups":
-            contacts = [c for c in contacts if due(c)]
-            contacts.sort(key=lambda c: c["follow_up"])
-        if query:
-            contacts = [c for c in contacts if query.casefold() in " ".join(
-                c[k] for k in ("first_name", "last_name", "company", "position", "email", "notes")
-            ).casefold()]
-        if stage in STAGES:
-            contacts = [c for c in contacts if c["stage"] == stage]
-        else:
-            stage = ""
-        filtered_count = len(contacts)
-        stage_counts = {s: sum(c["stage"] == s for c in contacts) for s in STAGES}
-        per_page = 60 if layout == "board" else 50
-        pages = max(1, (filtered_count + per_page - 1) // per_page)
+        stage = params.get("stage", "")
         try:
-            page = max(1, min(int(request.args.get("page", "1")), pages))
+            page = max(1, int(params.get("page", "1")))
         except ValueError:
             page = 1
+        return dict(view=view, q=params.get("q", "").strip(), stage=stage if stage in STAGES else "",
+                    layout="board" if params.get("layout") == "board" else "list", page=page)
+
+    due_filter = "follow_up != '' AND follow_up <= ? AND stage != 'Hired'"
+
+    @app.get("/")
+    def index():
+        state = list_state(request.args)
+        view, query, stage, layout = (state[key] for key in ("view", "q", "stage", "layout"))
+        today = date.today().isoformat()
+        where = "workspace=? AND archived=?"
+        params = [g.workspace, int(view == "archived")]
+        if view == "followups":
+            where += " AND " + due_filter
+            params.append(today)
+        if query:
+            where += """ AND instr(casefold(first_name || ' ' || last_name || ' ' || company
+                         || ' ' || position || ' ' || email || ' ' || notes), ?) > 0"""
+            params.append(query.casefold())
+        connection = db()
+        stage_counts = dict.fromkeys(STAGES, 0)
+        stage_counts.update(connection.execute(f"SELECT stage, count(*) FROM contacts WHERE {where} GROUP BY stage", params))
+        filtered_count = stage_counts[stage] if stage else sum(stage_counts.values())
+        if stage:
+            where += " AND stage=?"
+            params.append(stage)
+        per_page = 60 if layout == "board" else 50
+        pages = max(1, (filtered_count + per_page - 1) // per_page)
+        page = min(state["page"], pages)
         offset = (page - 1) * per_page
-        contacts = contacts[offset:offset + per_page]
+        order = "updated_at DESC, first_name, last_name, id"
+        if view == "followups":
+            order = "follow_up, " + order
+        contacts = connection.execute(f"""
+            SELECT id, first_name, last_name, email, company, position, url, connected_on, stage, follow_up, source
+            FROM contacts WHERE {where} ORDER BY {order} LIMIT ? OFFSET ?
+        """, (*params, per_page, offset)).fetchall()
+        stats = connection.execute(f"""
+            SELECT count(CASE WHEN archived=0 THEN 1 END) AS total,
+                   count(CASE WHEN archived=0 AND {due_filter} THEN 1 END) AS due_count,
+                   count(CASE WHEN archived=0 AND stage IN ('Contacted','Screening','Interviewing','Offer') THEN 1 END) AS conversations,
+                   count(CASE WHEN archived=0 AND stage='Hired' THEN 1 END) AS hired,
+                   count(CASE WHEN archived=1 THEN 1 END) AS archived_count,
+                   count(CASE WHEN source='Sample' THEN 1 END) AS has_demo
+            FROM contacts WHERE workspace=?
+        """, (today, g.workspace)).fetchone()
         selected = get_contact(request.args["person"]) if request.args.get("person") else None
         return render_template("index.html", contacts=contacts, selected=selected, stages=STAGES,
                                view=view, query=query, stage=stage, layout=layout, today=today,
                                filtered_count=filtered_count, stage_counts=stage_counts,
                                page=page, pages=pages, offset=offset,
-                               total=len(active), due_count=sum(due(c) for c in active),
-                               conversations=sum(c["stage"] in STAGES[1:5] for c in active),
-                               hired=sum(c["stage"] == "Hired" for c in active),
-                               archived_count=sum(c["archived"] for c in all_contacts),
-                               has_contacts=bool(all_contacts), has_demo=any(c["source"] == "Sample" for c in all_contacts))
+                               has_contacts=bool(stats["total"] or stats["archived_count"]), **dict(stats))
 
     @app.post("/contacts")
     def add_contact():
@@ -417,17 +440,21 @@ def create_app(test_config=None):
 
     @app.post("/contacts/<contact_id>")
     def update_contact(contact_id):
-        get_contact(contact_id)
+        previous = get_contact(contact_id)
+        state = list_state(request.args)
         try:
             contact = clean_contact(request.form)
         except ValueError as error:
             flash(str(error), "error")
-            return redirect(url_for("index", person=contact_id))
+            return redirect(url_for("index", person=contact_id, **state))
+        for field in FIELDS:
+            if normalize_line_endings(contact[field]) == normalize_line_endings(previous[field]):
+                contact[field] = previous[field]
         db().execute(f"UPDATE contacts SET {','.join(k + '=?' for k in FIELDS)}, updated_at=CURRENT_TIMESTAMP WHERE id=? AND workspace=?",
                      (*(contact[k] for k in FIELDS), contact_id, g.workspace))
         db().commit()
         flash("Changes saved.", "success")
-        return redirect(url_for("index", person=contact_id))
+        return redirect(url_for("index", person=contact_id, **state))
 
     @app.post("/contacts/<contact_id>/archive")
     def archive_contact(contact_id):
@@ -436,7 +463,28 @@ def create_app(test_config=None):
                      (int(not contact["archived"]), contact_id, g.workspace))
         db().commit()
         flash("Connection restored." if contact["archived"] else "Connection archived. Find it in Archive.", "success")
-        return redirect(url_for("index"))
+        return redirect(url_for("index", **list_state(request.args)))
+
+    @app.post("/contacts/stage")
+    def move_contacts():
+        state = list_state(request.args)
+        ids = request.form.getlist("contact_id")
+        stage = request.form.get("target_stage")
+        if not 1 <= len(ids) <= 50 or stage not in STAGES:
+            flash("Select connections on this page and choose a stage.", "error")
+        else:
+            placeholders = ",".join("?" for _ in ids)
+            cursor = db().execute(f"""
+                UPDATE contacts SET stage=?, updated_at=CURRENT_TIMESTAMP
+                WHERE workspace=? AND archived=0 AND stage != ? AND id IN ({placeholders})
+            """, (stage, g.workspace, stage, *ids))
+            db().commit()
+            count = cursor.rowcount
+            if count:
+                flash(f"Moved {count} connection{'s' if count != 1 else ''} to {stage}.", "success")
+            else:
+                flash("No selected connections needed a stage change.", "error")
+        return redirect(url_for("index", **state))
 
     @app.post("/import")
     def import_contacts():
