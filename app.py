@@ -1,0 +1,361 @@
+"""Relay: a small, browser-isolated recruiting workspace."""
+
+import csv
+import hashlib
+import io
+import os
+import secrets
+import sqlite3
+import uuid
+from datetime import date, timedelta
+from pathlib import Path
+from urllib.parse import urlparse
+
+from flask import (
+    Flask, abort, flash, g, make_response, redirect, render_template,
+    request, session, url_for,
+)
+
+STAGES = ("Prospect", "Contacted", "Screening", "Interviewing", "Offer", "Hired")
+FIELDS = ("first_name", "last_name", "email", "company", "position", "url",
+          "connected_on", "stage", "follow_up", "notes")
+HEADERS = ("First Name", "Last Name", "Email Address", "Company", "Position", "URL",
+           "Connected On", "Stage", "Follow Up", "Notes", "Archived")
+
+
+def profile_url(value):
+    value = value.strip()
+    if not value:
+        return ""
+    parsed = urlparse(value)
+    if (parsed.scheme not in ("http", "https") or parsed.username or parsed.password
+            or parsed.hostname not in ("linkedin.com", "www.linkedin.com")
+            or not parsed.path.startswith(("/in/", "/pub/"))):
+        raise ValueError("Use a LinkedIn profile URL starting with https://www.linkedin.com/in/.")
+    return "https://www.linkedin.com" + parsed.path.rstrip("/")
+
+
+def clean_contact(values):
+    result = {key: str(values.get(key) or "").strip() for key in FIELDS}
+    if not result["first_name"] and not result["last_name"]:
+        raise ValueError("Add a first or last name.")
+    for key, value in result.items():
+        if len(value) > (20000 if key == "notes" else 1000):
+            raise ValueError(f"{key.replace('_', ' ').capitalize()} is too long.")
+    result["url"] = profile_url(result["url"])
+    result["email"] = result["email"].lower()
+    if result["email"] and ("@" not in result["email"] or "\n" in result["email"]):
+        raise ValueError("Enter a valid email address.")
+    result["stage"] = result["stage"] or "Prospect"
+    if result["stage"] not in STAGES:
+        raise ValueError("Choose a valid recruiting stage.")
+    if result["follow_up"]:
+        try:
+            result["follow_up"] = date.fromisoformat(result["follow_up"]).isoformat()
+        except ValueError:
+            raise ValueError("Use a valid follow-up date (YYYY-MM-DD).") from None
+    return result
+
+
+def identity_keys(contact):
+    keys = set()
+    if contact["url"]:
+        keys.add(("url", contact["url"].casefold()))
+    if contact["email"]:
+        keys.add(("email", contact["email"].casefold()))
+    if not keys:
+        keys.add(("name", *(contact[k].casefold() for k in ("first_name", "last_name", "company"))))
+    return keys
+
+
+def read_connections(raw):
+    """Accept LinkedIn's preamble, UTF-8 BOM, quoted fields and Relay backups."""
+    try:
+        content = raw.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        raise ValueError("Save the connections file as a UTF-8 CSV and try again.") from None
+    try:
+        rows = list(csv.reader(io.StringIO(content), strict=True))
+    except csv.Error:
+        raise ValueError("This CSV could not be read. Try the original Connections.csv file.") from None
+    header_index = None
+    for index, row in enumerate(rows[:30]):
+        lowered = [cell.strip().lower() for cell in row]
+        if "first name" in lowered and "last name" in lowered:
+            header_index = index
+            break
+    if header_index is None:
+        raise ValueError("Couldn't find First Name and Last Name columns. Choose LinkedIn's Connections.csv.")
+    headers = [cell.strip().lower() for cell in rows[header_index]]
+    mapping = dict(zip((h.lower() for h in HEADERS), (*FIELDS, "archived")))
+    contacts, skipped = [], 0
+    data_rows = [row for row in rows[header_index + 1:] if any(cell.strip() for cell in row)]
+    if len(data_rows) > 10000:
+        raise ValueError("Import up to 10,000 connections at a time.")
+    for row in data_rows:
+        if len(row) != len(headers):
+            skipped += 1
+            continue
+        values = {mapping[h]: v for h, v in zip(headers, row) if h in mapping}
+        # Spreadsheet-safe exports prefix formulas with an apostrophe; restore on round trip.
+        values = {k: v[1:] if v.startswith(("'=", "'+", "'-", "'@")) else v
+                  for k, v in values.items()}
+        try:
+            contact = clean_contact(values)
+            contact["archived"] = int(values.get("archived", "").lower() in ("1", "true", "yes"))
+            contacts.append(contact)
+        except ValueError:
+            skipped += 1
+    if not contacts:
+        raise ValueError("No valid connections found. Check the names, profile URLs, and dates in the file.")
+    return contacts, skipped
+
+
+def create_app(test_config=None):
+    app = Flask(__name__)
+    data_dir = Path(os.environ.get("RELAY_DATA_DIR", str(Path.home() / ".local/share/relay")))
+    if test_config:
+        data_dir = Path(test_config.get("DATA_DIR", data_dir))
+    data_dir.mkdir(parents=True, exist_ok=True)
+    key_file = data_dir / "session.key"
+    try:
+        fd = os.open(key_file, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    except FileExistsError:
+        pass
+    else:
+        with os.fdopen(fd, "w") as file:
+            file.write(secrets.token_hex(32))
+    app.config.update(
+        SECRET_KEY=key_file.read_text(), DATABASE=str(data_dir / "relay.sqlite3"),
+        MAX_CONTENT_LENGTH=4 * 1024 * 1024, SESSION_COOKIE_HTTPONLY=True,
+        SESSION_COOKIE_SAMESITE="Lax", PERMANENT_SESSION_LIFETIME=timedelta(days=365),
+        SESSION_COOKIE_SECURE=os.environ.get("RELAY_SECURE_COOKIE", "0") == "1",
+    )
+    if test_config:
+        app.config.update(test_config)
+
+    def db():
+        if "db" not in g:
+            g.db = sqlite3.connect(app.config["DATABASE"], timeout=15)
+            g.db.row_factory = sqlite3.Row
+            g.db.execute("PRAGMA journal_mode=WAL")
+        return g.db
+
+    @app.teardown_appcontext
+    def close_db(error=None):
+        connection = g.pop("db", None)
+        if connection is not None:
+            connection.close()
+
+    with app.app_context():
+        db().executescript("""
+            CREATE TABLE IF NOT EXISTS contacts (
+                id TEXT PRIMARY KEY, workspace TEXT NOT NULL,
+                first_name TEXT NOT NULL, last_name TEXT NOT NULL,
+                email TEXT NOT NULL DEFAULT '', company TEXT NOT NULL DEFAULT '',
+                position TEXT NOT NULL DEFAULT '', url TEXT NOT NULL DEFAULT '',
+                connected_on TEXT NOT NULL DEFAULT '', stage TEXT NOT NULL DEFAULT 'Prospect',
+                follow_up TEXT NOT NULL DEFAULT '', notes TEXT NOT NULL DEFAULT '',
+                archived INTEGER NOT NULL DEFAULT 0, source TEXT NOT NULL DEFAULT 'Manual',
+                created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+            );
+            CREATE INDEX IF NOT EXISTS contacts_workspace ON contacts(workspace);
+        """)
+
+    @app.before_request
+    def workspace():
+        if request.path.startswith("/static/"):
+            return
+        session.permanent = True
+        if "workspace" not in session:
+            session["workspace"] = secrets.token_hex(32)
+            session["csrf"] = secrets.token_hex(32)
+        g.workspace = hashlib.sha256(session["workspace"].encode()).hexdigest()
+        if request.method == "POST" and not secrets.compare_digest(
+                request.form.get("csrf", ""), session.get("csrf", "")):
+            abort(400, "This form expired. Reload the page and try again.")
+
+    @app.after_request
+    def headers(response):
+        response.headers["X-Content-Type-Options"] = "nosniff"
+        response.headers["Referrer-Policy"] = "same-origin"
+        response.headers["Content-Security-Policy"] = (
+            "default-src 'self'; script-src 'self'; style-src 'self'; "
+            "img-src 'self' data:; base-uri 'self'; form-action 'self'; frame-ancestors 'self' https://*.devin.ai"
+        )
+        if not request.path.startswith("/static/"):
+            response.headers["Cache-Control"] = "no-store"
+        return response
+
+    def get_contact(contact_id):
+        contact = db().execute("SELECT * FROM contacts WHERE id=? AND workspace=?",
+                               (contact_id, g.workspace)).fetchone()
+        if contact is None:
+            abort(404)
+        return contact
+
+    def insert(contact, source):
+        contact_id = uuid.uuid4().hex
+        columns = ("id", "workspace", *FIELDS, "archived", "source")
+        values = (contact_id, g.workspace, *(contact[k] for k in FIELDS),
+                  contact.get("archived", 0), source)
+        db().execute(f"INSERT INTO contacts ({','.join(columns)}) VALUES ({','.join('?' for _ in columns)})", values)
+        return contact_id
+
+    def existing_keys():
+        rows = db().execute("SELECT * FROM contacts WHERE workspace=?", (g.workspace,)).fetchall()
+        return {key for row in rows for key in identity_keys(row)}
+
+    @app.get("/")
+    def index():
+        all_contacts = db().execute("SELECT * FROM contacts WHERE workspace=? ORDER BY updated_at DESC, first_name, last_name",
+                                    (g.workspace,)).fetchall()
+        today = date.today().isoformat()
+        view = request.args.get("view", "all")
+        if view not in ("all", "followups", "archived"):
+            view = "all"
+        query = request.args.get("q", "").strip()
+        stage = request.args.get("stage", "")
+        layout = "board" if request.args.get("layout") == "board" else "list"
+        active = [c for c in all_contacts if not c["archived"]]
+        due = lambda c: bool(c["follow_up"] and c["follow_up"] <= today and c["stage"] != "Hired")
+        contacts = [c for c in all_contacts if bool(c["archived"]) == (view == "archived")]
+        if view == "followups":
+            contacts = [c for c in contacts if due(c)]
+            contacts.sort(key=lambda c: c["follow_up"])
+        if query:
+            contacts = [c for c in contacts if query.casefold() in " ".join(
+                c[k] for k in ("first_name", "last_name", "company", "position", "email", "notes")
+            ).casefold()]
+        if stage in STAGES:
+            contacts = [c for c in contacts if c["stage"] == stage]
+        else:
+            stage = ""
+        selected = get_contact(request.args["person"]) if request.args.get("person") else None
+        return render_template("index.html", contacts=contacts, selected=selected, stages=STAGES,
+                               view=view, query=query, stage=stage, layout=layout, today=today,
+                               total=len(active), due_count=sum(due(c) for c in active),
+                               conversations=sum(c["stage"] in STAGES[1:5] for c in active),
+                               hired=sum(c["stage"] == "Hired" for c in active),
+                               archived_count=sum(c["archived"] for c in all_contacts),
+                               has_contacts=bool(all_contacts), has_demo=any(c["source"] == "Sample" for c in all_contacts))
+
+    @app.post("/contacts")
+    def add_contact():
+        try:
+            contact = clean_contact(request.form)
+            if identity_keys(contact) & existing_keys():
+                raise ValueError("This connection is already in your workspace.")
+        except ValueError as error:
+            flash(str(error), "error")
+            return redirect(url_for("index", dialog="add"))
+        contact_id = insert(contact, "Manual")
+        db().commit()
+        flash("Connection added.", "success")
+        return redirect(url_for("index", person=contact_id))
+
+    @app.post("/contacts/<contact_id>")
+    def update_contact(contact_id):
+        get_contact(contact_id)
+        try:
+            contact = clean_contact(request.form)
+        except ValueError as error:
+            flash(str(error), "error")
+            return redirect(url_for("index", person=contact_id))
+        db().execute(f"UPDATE contacts SET {','.join(k + '=?' for k in FIELDS)}, updated_at=CURRENT_TIMESTAMP WHERE id=? AND workspace=?",
+                     (*(contact[k] for k in FIELDS), contact_id, g.workspace))
+        db().commit()
+        flash("Changes saved.", "success")
+        return redirect(url_for("index", person=contact_id))
+
+    @app.post("/contacts/<contact_id>/archive")
+    def archive_contact(contact_id):
+        contact = get_contact(contact_id)
+        db().execute("UPDATE contacts SET archived=?, updated_at=CURRENT_TIMESTAMP WHERE id=? AND workspace=?",
+                     (int(not contact["archived"]), contact_id, g.workspace))
+        db().commit()
+        flash("Connection restored." if contact["archived"] else "Connection archived. Find it in Archive.", "success")
+        return redirect(url_for("index"))
+
+    @app.post("/import")
+    def import_contacts():
+        file = request.files.get("file")
+        try:
+            if not file or not file.filename:
+                raise ValueError("Choose a Connections.csv file to import.")
+            contacts, skipped = read_connections(file.read())
+        except ValueError as error:
+            flash(str(error), "error")
+            return redirect(url_for("index", dialog="import"))
+        imported = duplicates = 0
+        keys = existing_keys()
+        for contact in contacts:
+            contact_keys = identity_keys(contact)
+            if contact_keys & keys:
+                duplicates += 1
+                continue
+            insert(contact, "LinkedIn import")
+            keys.update(contact_keys)
+            imported += 1
+        db().commit()
+        flash(f"Imported {imported} connection{'s' if imported != 1 else ''}. {duplicates} already in your workspace. {skipped} invalid rows skipped. Existing notes and stages were kept.", "success")
+        return redirect(url_for("index"))
+
+    @app.get("/export")
+    def export_contacts():
+        output = io.StringIO(newline="")
+        writer = csv.writer(output)
+        writer.writerow(HEADERS)
+        for contact in db().execute("SELECT * FROM contacts WHERE workspace=? ORDER BY created_at, id", (g.workspace,)):
+            values = [contact[k] for k in FIELDS] + [str(contact["archived"])]
+            # Avoid spreadsheet formula execution in downloaded CSVs.
+            writer.writerow(["'" + v if v.lstrip().startswith(("=", "+", "-", "@")) else v for v in values])
+        response = make_response("\ufeff" + output.getvalue())
+        response.headers["Content-Type"] = "text/csv; charset=utf-8"
+        response.headers["Content-Disposition"] = 'attachment; filename="relay-connections.csv"'
+        return response
+
+    @app.post("/sample")
+    def sample():
+        if db().execute("SELECT 1 FROM contacts WHERE workspace=?", (g.workspace,)).fetchone():
+            return redirect(url_for("index"))
+        examples = [
+            ("Maya", "Chen", "Northstar", "Senior product designer", "Interviewing", -1, "Discussed design systems experience. Share the role brief before the next conversation."),
+            ("Alex", "Rivera", "Forma", "Staff software engineer", "Contacted", 0, "Interested in infrastructure and developer experience roles."),
+            ("Jordan", "Taylor", "Linear Labs", "Engineering manager", "Screening", 2, "Schedule a 30-minute introduction next week."),
+            ("Priya", "Shah", "Evergreen", "Product manager", "Prospect", None, "Strong background in B2B products."),
+            ("Sam", "Morgan", "Aperture", "Frontend engineer", "Offer", 3, "Follow up on offer questions."),
+            ("Emma", "Wilson", "Orbit", "Talent partner", "Hired", None, "Start date confirmed."),
+            ("Daniel", "Park", "Northstar", "Data scientist", "Prospect", None, ""),
+        ]
+        for first, last, company, position, stage, offset, notes in examples:
+            insert(clean_contact(dict(first_name=first, last_name=last, company=company,
+                                      position=position, stage=stage, notes=notes,
+                                      follow_up=(date.today() + timedelta(days=offset)).isoformat() if offset is not None else "")), "Sample")
+        db().commit()
+        flash("Sample connections added. These are fictional people; remove them whenever you're ready.", "success")
+        return redirect(url_for("index"))
+
+    @app.post("/sample/clear")
+    def clear_sample():
+        db().execute("DELETE FROM contacts WHERE workspace=? AND source='Sample'", (g.workspace,))
+        db().commit()
+        flash("Sample connections removed. Your own connections are unchanged.", "success")
+        return redirect(url_for("index"))
+
+    @app.errorhandler(413)
+    def too_large(error):
+        return render_template("error.html", message="This file is too large. Choose a CSV smaller than 4 MB."), 413
+
+    @app.errorhandler(400)
+    @app.errorhandler(404)
+    def bad_request(error):
+        return render_template("error.html", message=error.description), error.code
+
+    return app
+
+
+if __name__ == "__main__":
+    from waitress import serve
+    serve(create_app(), host="0.0.0.0", port=int(os.environ.get("PORT", "8000")))
