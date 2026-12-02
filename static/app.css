@@ -100,8 +100,8 @@ tr:has(.selection-cell input:checked){background:var(--blue-wash)}
   .import-steps a,.drawer-profile>a{min-height:44px;font-size:12px}
   .field-pair{grid-template-columns:repeat(2,minmax(0,1fr))}
   .contact-form label{min-width:0}
-  .drawer{overscroll-behavior:contain}
-  .drawer-top{position:sticky;top:0;background:var(--surface);z-index:1}
+  .drawer{--drawer-top-height:79px;overscroll-behavior:contain;scroll-padding-top:calc(var(--drawer-top-height) + 6px)}
+  .drawer-top{position:sticky;top:0;min-height:var(--drawer-top-height);padding-block:0;background:var(--surface);z-index:1}
   .drawer-notice{padding-inline:22px}
   .drawer-bottom{padding-inline:22px}
 }
