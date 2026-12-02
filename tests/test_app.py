@@ -195,6 +195,23 @@ def test_backup_restore_is_atomic_and_never_overwrites(client, app):
     assert [row["first_name"] for row in records(app)] == ["New", "Existing"]
 
 
+def test_backup_restores_maximum_length_profile_url_after_normalization(client, app):
+    prefix = "http://linkedin.com/in/"
+    slug = "x" * (1000 - len(prefix))
+    response = post(client, "/contacts", {"first_name": "Long URL", "url": prefix + slug})
+    assert b"Connection added." in response.data
+    backup = client.get("/backup")
+    expected_url = "https://www.linkedin.com/in/" + slug
+    assert backup.json["contacts"][0]["url"] == expected_url
+    assert len(expected_url) == 1005
+
+    other = app.test_client()
+    other.get("/")
+    response = post(other, "/backup/restore", {"file": (io.BytesIO(backup.data), "relay-backup.json")})
+    assert b"Restored 1 connection" in response.data
+    assert other.get("/backup").json == backup.json
+
+
 def test_backup_download_and_restore_share_the_same_file_size_limit(client, app):
     post(client, "/contacts", {"first_name": "Sized", "notes": "x" * 1000})
     file = client.get("/backup").data

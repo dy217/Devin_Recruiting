@@ -26,6 +26,8 @@ FIELDS = ("first_name", "last_name", "email", "company", "position", "url",
 HEADERS = ("First Name", "Last Name", "Email Address", "Company", "Position", "URL",
            "Connected On", "Stage", "Follow Up", "Notes", "Archived")
 BACKUP_FORMAT = "relay-backup-v1"
+CONTACT_FIELD_LIMIT = 1000
+BACKUP_URL_LIMIT = CONTACT_FIELD_LIMIT + len("https://www.") - len("http://")
 
 
 def profile_url(value):
@@ -40,12 +42,13 @@ def profile_url(value):
     return "https://www.linkedin.com" + parsed.path.rstrip("/")
 
 
-def clean_contact(values):
+def clean_contact(values, *, url_limit=CONTACT_FIELD_LIMIT):
     result = {key: str(values.get(key) or "").strip() for key in FIELDS}
     if not result["first_name"] and not result["last_name"]:
         raise ValueError("Add a first or last name.")
+    field_limits = {"notes": 20000, "url": url_limit}
     for key, value in result.items():
-        if len(value) > (20000 if key == "notes" else 1000):
+        if len(value) > field_limits.get(key, CONTACT_FIELD_LIMIT):
             raise ValueError(f"{key.replace('_', ' ').capitalize()} is too long.")
     result["url"] = profile_url(result["url"])
     result["email"] = result["email"].lower()
@@ -94,7 +97,7 @@ def read_backup(raw):
                 row[key].encode("utf-8")
             if row["url"] in ("https://www.linkedin.com/in", "https://www.linkedin.com/pub"):
                 row = dict(row, url=row["url"] + "/")
-            contact = clean_contact(row)
+            contact = clean_contact(row, url_limit=BACKUP_URL_LIMIT)
         except ValueError:
             raise ValueError(f"Connection {row_number:,} is invalid. Nothing was restored. Try the original backup file.") from None
         contacts.append(dict(contact, archived=row["archived"], source=row["source"]))
