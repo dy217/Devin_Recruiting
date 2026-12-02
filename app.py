@@ -21,8 +21,9 @@ from flask import (
 )
 
 STAGES = ("Prospect", "Contacted", "Screening", "Interviewing", "Offer", "Hired")
-FIELDS = ("first_name", "last_name", "email", "company", "position", "url",
-          "connected_on", "stage", "follow_up", "notes")
+PROFILE_FIELDS = ("first_name", "last_name", "email", "company", "position", "url", "connected_on")
+TRACKING_FIELDS = ("stage", "follow_up", "notes")
+FIELDS = (*PROFILE_FIELDS, *TRACKING_FIELDS)
 HEADERS = ("First Name", "Last Name", "Email Address", "Company", "Position", "URL",
            "Connected On", "Stage", "Follow Up", "Notes", "Archived")
 BACKUP_FORMAT = "relay-backup-v1"
@@ -104,28 +105,33 @@ def read_backup(raw):
     return contacts
 
 
+def connection_table(content):
+    malformed = False
+    for delimiter in (",", ";"):
+        rows = csv.reader(io.StringIO(content, newline=""), delimiter=delimiter, strict=True)
+        try:
+            for _, row in zip(range(30), rows):
+                headers = [cell.strip().lower() for cell in row]
+                if "first name" in headers and "last name" in headers:
+                    return headers, list(rows)
+        except csv.Error:
+            malformed = True
+    if malformed:
+        raise ValueError("This CSV could not be read. Check the quoting or export the connections table again.")
+    raise ValueError("Couldn't find First Name and Last Name columns. Choose LinkedIn's Connections.csv or a Numbers export of that table.")
+
+
 def read_connections(raw):
     """Accept LinkedIn's preamble, UTF-8 BOM, quoted fields and Relay backups."""
     try:
         content = raw.decode("utf-8-sig")
     except UnicodeDecodeError:
         raise ValueError("Save the connections file as a UTF-8 CSV and try again.") from None
-    try:
-        rows = list(csv.reader(io.StringIO(content), strict=True))
-    except csv.Error:
-        raise ValueError("This CSV could not be read. Try the original Connections.csv file.") from None
-    header_index = None
-    for index, row in enumerate(rows[:30]):
-        lowered = [cell.strip().lower() for cell in row]
-        if "first name" in lowered and "last name" in lowered:
-            header_index = index
-            break
-    if header_index is None:
-        raise ValueError("Couldn't find First Name and Last Name columns. Choose LinkedIn's Connections.csv.")
-    headers = [cell.strip().lower() for cell in rows[header_index]]
+    headers, rows = connection_table(content)
     mapping = dict(zip((h.lower() for h in HEADERS), (*FIELDS, "archived")))
+    is_backup = any(mapping.get(header) in (*TRACKING_FIELDS, "archived") for header in headers)
     contacts, skipped = [], 0
-    data_rows = [row for row in rows[header_index + 1:] if any(cell.strip() for cell in row)]
+    data_rows = [row for row in rows if any(cell.strip() for cell in row)]
     if len(data_rows) > 10000:
         raise ValueError("Import up to 10,000 connections at a time.")
     for row in data_rows:
@@ -144,7 +150,7 @@ def read_connections(raw):
             skipped += 1
     if not contacts:
         raise ValueError("No valid connections found. Check the names, profile URLs, and dates in the file.")
-    return contacts, skipped
+    return contacts, skipped, is_backup
 
 
 def read_numbers(raw):
@@ -296,7 +302,7 @@ def create_app(test_config=None):
         if len(raw) > app.config["MAX_CONTENT_LENGTH"]:
             raise click.ClickException("File is larger than 4 MB.")
         try:
-            contacts, skipped = read_numbers(raw) if source.lower().endswith(".numbers") else read_connections(raw)
+            contacts, skipped, _ = read_numbers(raw) if source.lower().endswith(".numbers") else read_connections(raw)
         except ValueError as error:
             raise click.ClickException(str(error)) from None
         workspace_secret = secrets.token_hex(32)
@@ -437,24 +443,82 @@ def create_app(test_config=None):
         file = request.files.get("file")
         try:
             if not file or not file.filename:
-                raise ValueError("Choose a Connections.csv file to import.")
+                raise ValueError("Choose a connections CSV or Apple Numbers file to import.")
             raw = file.read()
-            contacts, skipped = read_numbers(raw) if file.filename.lower().endswith(".numbers") else read_connections(raw)
+            contacts, skipped, is_backup = read_numbers(raw) if file.filename.lower().endswith(".numbers") else read_connections(raw)
         except ValueError as error:
             flash(str(error), "error")
             return redirect(url_for("index", dialog="import"))
-        imported = duplicates = 0
-        keys = existing_keys()
+        urls_by_email, emails_without_url = {}, set()
+        if not is_backup:
+            for contact in contacts:
+                email = contact["email"].casefold()
+                if not email:
+                    continue
+                if contact["url"]:
+                    urls_by_email.setdefault(email, set()).add(contact["url"].casefold())
+                else:
+                    emails_without_url.add(email)
+        disputed_emails = {email for email, urls in urls_by_email.items() if len(urls) > 1}
+
+        connection = db()
+        connection.execute("BEGIN IMMEDIATE")
+        existing = {}
+        for row in connection.execute("SELECT * FROM contacts WHERE workspace=?", (g.workspace,)):
+            for key in identity_keys(row):
+                existing.setdefault(key, {})[row["id"]] = row
+
+        imported = updated = duplicates = conflicts = 0
+        seen_keys, matched_ids = set(), set()
         for contact in contacts:
             contact_keys = identity_keys(contact)
-            if contact_keys & keys:
+            matches = {row_id: row for key in contact_keys for row_id, row in existing.get(key, {}).items()}
+            if is_backup and matches:
                 duplicates += 1
                 continue
-            insert(contact, "LinkedIn import")
-            keys.update(contact_keys)
-            imported += 1
-        db().commit()
-        flash(f"Imported {imported} connection{'s' if imported != 1 else ''}. {duplicates} already in your workspace. {skipped} invalid rows skipped. Existing notes and stages were kept.", "success")
+            if len(matches) > 1:
+                conflicts += 1
+                continue
+            row = next(iter(matches.values()), None)
+            if contact["email"].casefold() in disputed_emails:
+                if row is None or not contact["url"] or not contact_keys <= identity_keys(row):
+                    conflicts += 1
+                    continue
+            if row is not None and row["url"] and contact["url"] and row["url"].casefold() != contact["url"].casefold():
+                conflicts += 1
+                continue
+            if seen_keys & contact_keys or matches.keys() & matched_ids:
+                duplicates += 1
+                continue
+            seen_keys.update(contact_keys)
+            if row is None:
+                insert(contact, "LinkedIn import")
+                imported += 1
+                continue
+            matched_ids.add(row["id"])
+            seen_keys.update(identity_keys(row))
+            changes = {key: contact[key] for key in PROFILE_FIELDS if contact[key] and contact[key] != row[key]}
+            if row["email"].casefold() in emails_without_url:
+                changes.pop("email", None)
+            if not changes:
+                duplicates += 1
+                continue
+            connection.execute(
+                f"UPDATE contacts SET {','.join(key + '=?' for key in changes)}, updated_at=CURRENT_TIMESTAMP WHERE id=? AND workspace=?",
+                (*changes.values(), row["id"], g.workspace),
+            )
+            updated += 1
+        connection.commit()
+        summary = (
+            f"Imported {imported} connection{'s' if imported != 1 else ''}. "
+            f"Updated {updated}. {duplicates} already in your workspace or repeated in this file. "
+            f"{skipped} invalid row{'s' if skipped != 1 else ''} skipped."
+        )
+        if conflicts:
+            summary += f" Skipped {conflicts} with conflicting profiles or emails."
+        if duplicates or updated or conflicts:
+            summary += " Your recruiting progress was kept."
+        flash(summary, "success")
         return redirect(url_for("index"))
 
     @app.get("/export")
@@ -545,7 +609,7 @@ def create_app(test_config=None):
     def too_large(error):
         if request.endpoint == "restore_backup":
             return backup_error("This backup is too large to restore.")
-        return render_template("error.html", message="This file is too large. Choose a CSV smaller than 4 MB."), 413
+        return render_template("error.html", message="This file is too large. Choose a CSV or Numbers file smaller than 4 MB."), 413
 
     @app.errorhandler(400)
     @app.errorhandler(404)

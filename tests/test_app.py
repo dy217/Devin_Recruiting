@@ -49,7 +49,7 @@ def test_empty_workspace_and_sample_lifecycle(client, app):
 
 def test_linkedin_preamble_bom_and_quoted_multiline():
     raw = '\ufeffNotes:\nConnections exported by LinkedIn\n\nFirst Name,Last Name,URL,Email Address,Company,Position,Connected On\nMaya,Chen,https://www.linkedin.com/in/maya-chen/,MAYA@example.com,"Acme, Inc.","Engineer\nand designer",01 Dec 2026\n'
-    contacts, skipped = read_connections(raw.encode())
+    contacts, skipped, _ = read_connections(raw.encode())
     assert skipped == 0
     assert contacts[0]["company"] == "Acme, Inc."
     assert contacts[0]["position"] == "Engineer\nand designer"
@@ -70,11 +70,151 @@ def test_import_deduplicates_and_preserves_notes(client, app):
     assert records(app)[0]["stage"] == "Interviewing"
 
 
+def test_numbers_csv_handles_semicolons_and_old_mac_line_endings(client, app):
+    raw = (
+        '\ufeffConnections table\rFirst Name;Last Name;URL;Email Address;Company;Position;Connected On;Extra\r'
+        'Léo;Example;;;“Example”;"Head of ""Product""; Design";4/12/24;ignored\r'
+        'Léo;Example;;;“Example”;"Head of ""Product""; Design";4/12/24;ignored\r'
+        ';;;;No name;;;\r;;;;;;;\r'
+    )
+    response = post(client, "/import", {"file": (io.BytesIO(raw.encode()), "Numbers export.csv")})
+    assert b"Imported 1 connection." in response.data
+    assert b"1 already in your workspace or repeated in this file" in response.data
+    assert b"1 invalid row skipped." in response.data
+    contact, = records(app)
+    assert contact["first_name"] == "Léo"
+    assert contact["position"] == 'Head of "Product"; Design'
+    assert contact["connected_on"] == "4/12/24"
+
+
+def test_reimport_refreshes_profiles_without_overwriting_progress_or_removing_contacts(client, app):
+    header = b"First Name,Last Name,URL,Email Address,Company,Position\n"
+    initial = header + (
+        b"Ava,Fable,https://www.linkedin.com/in/ava,ava@example.test,Old Lab,Engineer\n"
+        b"Noor,Fiction,,,Paper Work,Designer\n"
+    )
+    post(client, "/import", {"file": (io.BytesIO(initial), "Connections.csv")})
+    ava = next(contact for contact in records(app) if contact["first_name"] == "Ava")
+    path = f'/contacts/{ava["id"]}'
+    post(client, path, {**ava, "stage": "Interviewing", "notes": "Keep this", "follow_up": "2026-12-31"})
+    post(client, f"{path}/archive")
+    fresh = header + (
+        b"Ava,Fable,https://www.linkedin.com/in/ava/,,New Lab,Staff Engineer\n"
+        b"Ava,Fable,https://www.linkedin.com/in/ava/,,Ignore repeat,Director\n"
+        b"Rin,Invented,,rin@example.test,Ink Studio,Strategist\n"
+    )
+    response = post(client, "/import", {"file": (io.BytesIO(fresh), "Connections.csv")})
+    assert b"Imported 1 connection. Updated 1. 1 already in your workspace or repeated in this file." in response.data
+    contacts = {contact["first_name"]: contact for contact in records(app)}
+    assert contacts.keys() == {"Ava", "Noor", "Rin"}
+    assert contacts["Ava"]["id"] == ava["id"]
+    assert contacts["Ava"]["company"] == "New Lab"
+    assert contacts["Ava"]["position"] == "Staff Engineer"
+    assert contacts["Ava"]["email"] == "ava@example.test"
+    assert contacts["Ava"]["stage"] == "Interviewing"
+    assert contacts["Ava"]["notes"] == "Keep this"
+    assert contacts["Ava"]["follow_up"] == "2026-12-31"
+    assert contacts["Ava"]["archived"] == 1
+    response = post(client, "/import", {"file": (io.BytesIO(fresh), "Connections.csv")})
+    assert b"Imported 0 connections. Updated 0. 3 already in your workspace or repeated in this file." in response.data
+
+    backup = (
+        b"First Name,Last Name,URL,Company,Notes\n"
+        b"Ava,Fable,https://www.linkedin.com/in/ava,Backup Lab,Old notes\n"
+    )
+    response = post(client, "/import", {"file": (io.BytesIO(backup), "relay-connections.csv")})
+    assert b"Imported 0 connections. Updated 0." in response.data
+    assert next(contact for contact in records(app) if contact["first_name"] == "Ava") == contacts["Ava"]
+
+
+def test_reimport_skips_conflicting_identities(client, app):
+    header = b"First Name,Last Name,URL,Email Address,Company\n"
+    initial = header + (
+        b"Ava,Fable,https://www.linkedin.com/in/ava,ava@example.test,Old Lab\n"
+        b"Rin,Invented,https://www.linkedin.com/in/rin,rin@example.test,Ink Studio\n"
+    )
+    post(client, "/import", {"file": (io.BytesIO(initial), "Connections.csv")})
+    original = records(app)
+    conflicts = header + (
+        b"Ava,Fable,https://www.linkedin.com/in/ava,rin@example.test,Other Lab\n"
+        b"Kate,Example,https://www.linkedin.com/in/kate,ava@example.test,Other Lab\n"
+    )
+    response = post(client, "/import", {"file": (io.BytesIO(conflicts), "Connections.csv")})
+    assert b"Skipped 2 with conflicting profiles or emails." in response.data
+    assert records(app) == original
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_reimport_rejects_an_email_claimed_by_distinct_profiles(client, app, reverse):
+    header = b"First Name,Last Name,URL,Email Address,Company\n"
+    initial = header + b"Ava,Fable,https://www.linkedin.com/in/ava,ava@example.test,Old Lab\n"
+    post(client, "/import", {"file": (io.BytesIO(initial), "Connections.csv")})
+    original = records(app)
+    rows = [
+        b"Ava,Fable,https://www.linkedin.com/in/ava,shared@example.test,New Lab\n",
+        b"Rin,Invented,https://www.linkedin.com/in/rin,shared@example.test,Ink Studio\n",
+    ]
+    raw = header + b"".join(reversed(rows) if reverse else rows)
+    response = post(client, "/import", {"file": (io.BytesIO(raw), "Connections.csv")})
+    assert b"Skipped 2 with conflicting profiles or emails." in response.data
+    assert records(app) == original
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_reimport_refreshes_the_saved_owner_of_a_disputed_email(client, app, reverse):
+    header = b"First Name,Last Name,URL,Email Address,Company,Position\n"
+    initial = header + b"Ava,Fable,https://www.linkedin.com/in/ava,ava@example.test,Old Lab,Engineer\n"
+    post(client, "/import", {"file": (io.BytesIO(initial), "Connections.csv")})
+    original, = records(app)
+    rows = [
+        b"Ava,Fable,https://www.linkedin.com/in/ava,ava@example.test,New Lab,Staff Engineer\n",
+        b"Rin,Invented,https://www.linkedin.com/in/rin,ava@example.test,Ink Studio,Designer\n",
+    ]
+    raw = header + b"".join(reversed(rows) if reverse else rows)
+    response = post(client, "/import", {"file": (io.BytesIO(raw), "Connections.csv")})
+    refreshed, = records(app)
+    assert refreshed["company"] == "New Lab"
+    assert refreshed["position"] == "Staff Engineer"
+    assert refreshed["id"] == original["id"]
+    assert b"Imported 0 connections. Updated 1." in response.data
+    assert b"Skipped 1 with conflicting profiles or emails." in response.data
+
+
+def test_reimport_does_not_split_a_profile_when_the_file_also_uses_its_old_email(client, app):
+    header = b"First Name,Last Name,URL,Email Address,Company\n"
+    initial = header + b"Ava,Fable,https://www.linkedin.com/in/ava,old@example.test,Old Lab\n"
+    post(client, "/import", {"file": (io.BytesIO(initial), "Connections.csv")})
+    contact, = records(app)
+    post(client, f'/contacts/{contact["id"]}', {**contact, "stage": "Interviewing", "notes": "Keep this"})
+    raw = header + (
+        b"Ava,Fable,https://www.linkedin.com/in/ava,new@example.test,New Lab\n"
+        b"Ava,Fable,,old@example.test,Old Lab\n"
+    )
+    post(client, "/import", {"file": (io.BytesIO(raw), "Connections.csv")})
+    only_contact, = records(app)
+    assert only_contact["company"] == "New Lab"
+    post(client, "/import", {"file": (io.BytesIO(raw), "Connections.csv")})
+    assert records(app) == [only_contact]
+    assert only_contact["id"] == contact["id"]
+    assert only_contact["email"] == "old@example.test"
+    assert only_contact["notes"] == "Keep this"
+    assert only_contact["stage"] == "Interviewing"
+
+    unambiguous = header + b"Ava,Fable,https://www.linkedin.com/in/ava,new@example.test,New Lab\n"
+    post(client, "/import", {"file": (io.BytesIO(unambiguous), "Connections.csv")})
+    refreshed, = records(app)
+    assert refreshed["id"] == contact["id"]
+    assert refreshed["email"] == "new@example.test"
+
+
 @pytest.mark.parametrize("raw", [b"not,a,connections,file", b"\xff\xfe", b'First Name,Last Name\n"unterminated,field', b"First Name,Last Name\n,\n"])
 def test_bad_imports_are_friendly_and_atomic(client, app, raw):
     response = post(client, "/import", {"file": (io.BytesIO(raw), "bad.csv")})
     assert response.status_code == 200
     assert b'notice error' in response.data
+    import_dialog = response.data.split(b'<dialog id="import-dialog"', 1)[1].split(b"</dialog>", 1)[0]
+    assert b'data-auto-open' in import_dialog
+    assert b'class="notice error" role="alert"' in import_dialog
     assert records(app) == []
 
 

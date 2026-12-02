@@ -28,13 +28,17 @@ There are no pre-commit hooks in this repository.
 3. When LinkedIn emails you, download and unzip it.
 4. In Relay, click **Import connections** and select **Connections.csv**.
 
-The importer accepts Apple Numbers files, LinkedIn's preamble, UTF-8 BOM, quoted commas, and multiline
-fields. It imports names, profile URLs, email (when available), company, role,
-and connected date. Limits: 4 MB per request and 10,000 data rows. Invalid rows
-are skipped with a count. Duplicate URLs or emails are skipped; when both are
-absent, name + company is the fallback. Reimporting never overwrites recruiting
-notes, dates, or stages. Relay does not connect to or scrape LinkedIn and never
-asks for your LinkedIn credentials.
+The importer accepts Apple Numbers files and UTF-8 CSVs with commas or
+semicolons, including LinkedIn's preamble, a BOM, and quoted multiline fields.
+It imports names, profile URLs, email (when available), company, role, and
+connected date. Limits: 4 MB per request and 10,000 data rows.
+
+Reimporting a connections export adds new people and refreshes nonblank profile
+details for matches by LinkedIn URL or email. When neither is available, a
+matching name and company is required. Repeated, invalid, and conflicting rows
+are skipped with counts. Existing notes, stages, follow-ups, and archive status
+stay intact, and contacts omitted from the file are not removed. Relay does not
+connect to or scrape LinkedIn and never asks for your LinkedIn credentials.
 
 ## Data, privacy, and backups
 
