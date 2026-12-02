@@ -43,7 +43,7 @@
       <div class="toolbar">
         <form class="filters" method="get" role="search">
           <input type="hidden" name="view" value="{{ view }}"><input type="hidden" name="layout" value="{{ layout }}">
-          <div class="search-field">{{ icon('search', 18) }}<input type="search" name="q" value="{{ query }}" aria-label="Search connections" placeholder="Search connections"><button class="search-submit">Search</button></div>
+          <div class="search-field">{{ icon('search', 18) }}<input type="search" name="q" value="{{ query }}" aria-label="Search connections" placeholder="Search…"><button class="search-submit">Search</button></div>
           <label class="sr-only" for="stage-filter">Filter by stage</label><select id="stage-filter" name="stage" data-submit><option value="">All stages</option>{% for s in stages %}<option value="{{ s }}" {{ 'selected' if stage == s }}>{{ s }} ({{ stage_counts[s] }})</option>{% endfor %}</select><noscript><button class="button">Apply filters</button></noscript>
           {% if query or stage %}<a class="text-button" href="{{ url_for('index', view=view, layout=layout) }}">Clear</a>{% endif %}
         </form>
