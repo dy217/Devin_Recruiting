@@ -214,7 +214,7 @@ def create_app(test_config=None):
         if "workspace" not in session:
             session["workspace"] = secrets.token_hex(32)
             session["csrf"] = secrets.token_hex(32)
-        g.workspace = hashlib.sha256(session["workspace"].encode()).hexdigest()
+        g.workspace = session.get("workspace_id") or hashlib.sha256(session["workspace"].encode()).hexdigest()
         if request.method == "POST" and not secrets.compare_digest(
                 request.form.get("csrf", ""), session.get("csrf", "")):
             abort(400, "This form expired. Reload the page and try again.")
@@ -276,7 +276,7 @@ def create_app(test_config=None):
             keys.update(contact_keys)
             imported += 1
         db().execute("INSERT INTO workspace_invites VALUES (?,?,?)", (
-            hashlib.sha256(token.encode()).hexdigest(), workspace_secret,
+            hashlib.sha256(token.encode()).hexdigest(), "id:" + g.workspace,
             (date.today() + timedelta(days=7)).isoformat()))
         destination = Path(output).expanduser()
         # Never print the capability link to logs or commit it to the repository.
@@ -303,11 +303,12 @@ def create_app(test_config=None):
             abort(400, "This workspace has already been opened.")
         # Keep any contacts already created in this browser instead of stranding
         # their only workspace credential when activating the imported network.
-        destination = hashlib.sha256(invite["workspace"].encode()).hexdigest()
+        destination = (invite["workspace"][3:] if invite["workspace"].startswith("id:")
+                       else hashlib.sha256(invite["workspace"].encode()).hexdigest())
         if destination != g.workspace:
             db().execute("UPDATE contacts SET workspace=? WHERE workspace=?", (destination, g.workspace))
         db().commit()
-        session["workspace"] = invite["workspace"]
+        session["workspace_id"] = destination
         session["csrf"] = secrets.token_hex(32)
         flash("Your imported connections are ready. Welcome to your workspace.", "success")
         return redirect(url_for("index"))
