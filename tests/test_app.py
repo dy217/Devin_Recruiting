@@ -212,6 +212,45 @@ def test_backup_restores_maximum_length_profile_url_after_normalization(client, 
     assert other.get("/backup").json == backup.json
 
 
+def test_backup_restores_duplicate_profiles_brought_together_by_activation(client, app, tmp_path):
+    url = "https://www.linkedin.com/in/fictional-activation"
+    source = tmp_path / "prepared.csv"
+    source.write_text("First Name,Last Name,URL,Company\n"
+                      f"Rhea,Fictional,{url},Prepared Company\n")
+    invite = tmp_path / "private-access.md"
+    result = app.test_cli_runner().invoke(args=[
+        "prepare", str(source), "--base-url", "https://relay.example", "--output", str(invite),
+    ])
+    assert result.exit_code == 0, result.output
+    link = "/open/" + invite.read_text().split("/open/", 1)[1].split(")", 1)[0]
+    post(client, "/contacts", {
+        "first_name": "Rhea", "last_name": "Fictional", "url": url,
+        "company": "Browser Company", "stage": "Offer", "follow_up": "2026-12-31",
+        "notes": "Fictional interview\nDiscussed next steps",
+    })
+    contact = next(row for row in records(app) if row["source"] == "Manual")
+    post(client, f'/contacts/{contact["id"]}/archive')
+
+    assert b"Your imported connections are ready." in post(client, link).data
+    backup = client.get("/backup")
+    contacts = {row["source"]: row for row in backup.json["contacts"]}
+    assert len(backup.json["contacts"]) == 2
+    assert contacts["Manual"]["url"] == contacts["LinkedIn import"]["url"] == url
+    assert contacts["Manual"]["notes"] == "Fictional interview\nDiscussed next steps"
+    assert contacts["Manual"]["stage"] == "Offer"
+    assert contacts["Manual"]["follow_up"] == "2026-12-31"
+    assert contacts["Manual"]["archived"] == 1
+    assert contacts["LinkedIn import"]["company"] == "Prepared Company"
+
+    other = app.test_client()
+    other.get("/")
+    response = post(other, "/backup/restore", {"file": (io.BytesIO(backup.data), "relay-backup.json")})
+    assert b"Restored 2 connections" in response.data
+    restored = other.get("/backup").json["contacts"]
+    assert len(restored) == 2
+    assert {row["source"]: row for row in restored} == contacts
+
+
 def test_backup_download_and_restore_share_the_same_file_size_limit(client, app):
     post(client, "/contacts", {"first_name": "Sized", "notes": "x" * 1000})
     file = client.get("/backup").data
