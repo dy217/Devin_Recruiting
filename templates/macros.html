@@ -56,3 +56,4 @@
 </div>
 <label>Notes<textarea name="notes" rows="5" maxlength="20000" placeholder="Conversations, interests, and your next step…">{{ c.notes if c else '' }}</textarea></label>
 {% endmacro %}
+{% macro due_label(c) %}{% if c.follow_up %}{% set late = c.follow_up|days_overdue %}{% set pending = c.stage != 'Hired' %}<span class="due-label {{ 'overdue' if late > 0 and pending else 'today' if late == 0 and pending }}">{{ icon('clock', 14) }}{{ 'Today' if late == 0 else c.follow_up|nice_date }}{% if late > 0 and pending %}<small>{{ late }} day{{ 's' if late != 1 }} overdue</small>{% endif %}</span>{% else %}<span class="muted">Not scheduled</span>{% endif %}{% endmacro %}

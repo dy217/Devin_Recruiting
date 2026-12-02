@@ -72,3 +72,22 @@ document.querySelectorAll('form').forEach(form => {
     });
   });
 });
+const timeZone = Intl.DateTimeFormat().resolvedOptions().timeZone;
+if (timeZone && !document.cookie.split('; ').includes(`relay_tz=${timeZone}`)) {
+  // Follow-ups are due by the browser's calendar day, not the server's.
+  const secure = location.protocol === 'https:' ? '; SameSite=None; Secure' : '; SameSite=Lax';
+  document.cookie = `relay_tz=${timeZone}; path=/; max-age=31536000${secure}`;
+  if (document.cookie.includes(`relay_tz=${timeZone}`) && !document.querySelector('.notice') && !sessionStorage.getItem('relay-tz-reload')) {
+    sessionStorage.setItem('relay-tz-reload', '1');
+    location.reload();
+  }
+}
+document.querySelector('[data-autofocus]')?.focus();
+document.querySelectorAll('.next-choices').forEach(choices => {
+  const dateInput = choices.querySelector('.pick-date input[type="date"]');
+  const dateChoice = choices.querySelector('[data-date-choice]');
+  const sync = () => { dateInput.required = dateChoice.checked; };
+  dateInput.addEventListener('input', () => { dateChoice.checked = true; sync(); });
+  choices.addEventListener('change', sync);
+  sync();
+});

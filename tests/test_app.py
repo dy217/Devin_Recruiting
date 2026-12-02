@@ -601,3 +601,122 @@ def test_private_preparation_and_one_use_activation(app, tmp_path):
     assert other.get(link).status_code == 404
     assert b"Prepared Contact" not in other.get("/").data
     assert owner.get("/").status_code == 200
+
+
+def add(client, app, **fields):
+    post(client, "/contacts", {"first_name": "Riley", "last_name": "Brooks", **fields})
+    return records(app)[-1]
+
+
+def test_log_conversation_prepends_dated_note_and_reschedules(client, app):
+    today = date.today()
+    contact = add(client, app, follow_up=(today - timedelta(days=2)).isoformat(), notes="Met at meetup.")
+    response = post(client, f'/contacts/{contact["id"]}/log?view=followups',
+                    {"note": "Call went well.", "next": "week", "stage": "Screening"},
+                    follow_redirects=False)
+    assert "view=followups" in response.headers["Location"]
+    row = records(app)[0]
+    assert row["notes"] == f"{today:%b} {today.day}, {today.year} — Call went well.\n\nMet at meetup."
+    assert row["follow_up"] == (today + timedelta(days=7)).isoformat()
+    assert row["stage"] == "Screening"
+    page = client.get("/?view=followups").data
+    assert b"Note saved. Next follow-up with Riley Brooks" in page
+    assert b"Coming up this week" in page
+
+
+@pytest.mark.parametrize("choice,expected", [("tomorrow", 1), ("none", None), ("keep", 0)])
+def test_log_follow_up_choices(client, app, choice, expected):
+    today = date.today()
+    contact = add(client, app, follow_up=today.isoformat())
+    post(client, f'/contacts/{contact["id"]}/log', {"note": "Quick check-in.", "next": choice})
+    want = "" if expected is None else (today + timedelta(days=expected)).isoformat()
+    assert records(app)[0]["follow_up"] == want
+
+
+def test_log_requires_a_change_and_valid_date(client, app):
+    contact = add(client, app, follow_up="2030-01-01")
+    response = post(client, f'/contacts/{contact["id"]}/log', {"note": " ", "next": "keep"})
+    assert b"Write a quick note or choose a next follow-up." in response.data
+    response = post(client, f'/contacts/{contact["id"]}/log?view=followups', {"note": "Draft to keep", "next": "date",
+                                                                              "next_date": "", "stage": "Offer"})
+    assert response.status_code == 400
+    assert b'role="alert">Pick a valid follow-up date.' in response.data
+    assert b">Draft to keep</textarea>" in response.data
+    assert b'value="date" data-date-choice checked' in response.data
+    assert b"<option selected>Offer</option>" in response.data
+    assert records(app)[0]["notes"] == ""
+    post(client, f'/contacts/{contact["id"]}/log', {"next": "date", "next_date": "2031-02-03"})
+    assert records(app)[0]["follow_up"] == "2031-02-03"
+    assert records(app)[0]["notes"] == ""
+
+
+def test_quick_snooze_and_done_from_follow_ups(client, app):
+    today = date.today()
+    contact = add(client, app, follow_up=today.isoformat())
+    page = client.get("/?view=followups").data
+    assert b"Log note" in page and b"Next week" in page
+    response = post(client, f'/contacts/{contact["id"]}/follow-up?view=followups&q=Riley', {"next": "tomorrow"},
+                    follow_redirects=False)
+    assert "view=followups" in response.headers["Location"] and "q=Riley" in response.headers["Location"]
+    assert records(app)[0]["follow_up"] == (today + timedelta(days=1)).isoformat()
+    post(client, f'/contacts/{contact["id"]}/follow-up', {"next": "none"})
+    assert records(app)[0]["follow_up"] == ""
+    response = post(client, f'/contacts/{contact["id"]}/follow-up', {"next": "bogus"})
+    assert b"Choose when to follow up next." in response.data
+
+
+def test_follow_ups_use_browser_time_zone(client, app):
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+    kiritimati = datetime.now(ZoneInfo("Pacific/Kiritimati")).date()
+    add(client, app, follow_up=kiritimati.isoformat())
+    if kiritimati != date.today():
+        assert b"Today and overdue" in client.get("/").data
+        assert b"You\xe2\x80\x99re all caught up" in client.get("/?view=followups").data
+    client.set_cookie("relay_tz", "Pacific/Kiritimati")
+    page = client.get("/?view=followups").data
+    assert b"Riley Brooks" in page and b"Coming up this week" not in page
+    client.set_cookie("relay_tz", "Not/AZone")
+    assert client.get("/?view=followups").status_code == 200
+
+
+def test_follow_up_actions_keep_searches_that_match_defaults(client, app):
+    contact = add(client, app, follow_up=date.today().isoformat(), notes="Met at all-hands.")
+    page = client.get(f'/?view=followups&q=all&person={contact["id"]}').data.decode()
+    assert f'/contacts/{contact["id"]}/log?view=followups&amp;q=all' in page
+    assert f'/contacts/{contact["id"]}/follow-up?view=followups&amp;q=all' in page
+
+
+def test_upcoming_follows_search_and_stage(client, app):
+    soon = (date.today() + timedelta(days=2)).isoformat()
+    add(client, app, first_name="Maya", stage="Interviewing", follow_up=soon)
+    add(client, app, first_name="Jordan", stage="Screening", follow_up=soon)
+    page = client.get("/?view=followups&q=maya&stage=Interviewing").data
+    upcoming = page.split(b"Coming up this week", 1)[1]
+    assert b"Maya" in upcoming and b"Jordan" not in upcoming
+
+
+def test_successive_logs_keep_every_note(client, app):
+    contact = add(client, app, notes="Met at meetup.")
+    for note in ("First call", "Second call"):
+        post(client, f'/contacts/{contact["id"]}/log', {"note": note, "next": "keep"})
+    notes = records(app)[0]["notes"]
+    assert notes.index("Second call") < notes.index("First call") < notes.index("Met at meetup.")
+
+
+def test_upcoming_shows_total_beyond_list_limit(client, app):
+    soon = (date.today() + timedelta(days=3)).isoformat()
+    for n in range(52):
+        add(client, app, first_name=f"Person{n}", follow_up=soon)
+    page = client.get("/?view=followups").data
+    assert b'Coming up this week <span class="count">52</span>' in page
+    assert b"Showing the next 50 of 52." in page
+
+
+def test_full_notes_still_allow_follow_up_changes(client, app):
+    contact = add(client, app, follow_up="2030-01-01")
+    with sqlite3.connect(app.config["DATABASE"]) as connection:
+        connection.execute("UPDATE contacts SET notes=?", ("x" * 20000,))
+    response = post(client, f'/contacts/{contact["id"]}/log', {"note": "", "next": "tomorrow", "stage": "Contacted"})
+    assert response.status_code == 200
+    assert records(app)[0]["follow_up"] == (date.today() + timedelta(days=1)).isoformat()

@@ -11,9 +11,10 @@ import sqlite3
 import tempfile
 import uuid
 import zipfile
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from urllib.parse import urlparse
+from zoneinfo import ZoneInfo
 
 import click
 from flask import (
@@ -25,6 +26,26 @@ STAGES = ("Prospect", "Contacted", "Screening", "Interviewing", "Offer", "Hired"
 PROFILE_FIELDS = ("first_name", "last_name", "email", "company", "position", "url", "connected_on")
 TRACKING_FIELDS = ("stage", "follow_up", "notes")
 FIELDS = (*PROFILE_FIELDS, *TRACKING_FIELDS)
+SNOOZE_DAYS = {"tomorrow": 1, "3days": 3, "week": 7, "2weeks": 14}
+
+
+def local_today(tz_name):
+    """Today's date in the browser's time zone, so follow-ups flip at the user's midnight."""
+    if tz_name and len(tz_name) <= 64:
+        try:
+            return datetime.now(ZoneInfo(tz_name)).date()
+        except Exception:
+            pass
+    return date.today()
+
+
+def nice_date(value, today=None):
+    try:
+        day = date.fromisoformat(value)
+    except (TypeError, ValueError):
+        return value
+    label = f"{day:%b} {day.day}"
+    return label if today is None or day.year == today.year else f"{label}, {day.year}"
 HEADERS = ("First Name", "Last Name", "Email Address", "Company", "Position", "URL",
            "Connected On", "Stage", "Follow Up", "Notes", "Archived")
 BACKUP_FORMAT = "relay-backup-v1"
@@ -265,6 +286,7 @@ def create_app(test_config=None):
             session["workspace"] = secrets.token_hex(32)
             session["csrf"] = secrets.token_hex(32)
         g.workspace = session.get("workspace_id") or hashlib.sha256(session["workspace"].encode()).hexdigest()
+        g.today = local_today(request.cookies.get("relay_tz"))
         if request.method == "POST" and not secrets.compare_digest(
                 request.form.get("csrf", ""), session.get("csrf", "")):
             abort(400, "This form expired. Reload the page and try again.")
@@ -363,6 +385,17 @@ def create_app(test_config=None):
         flash("Your imported connections are ready. Welcome to your workspace.", "success")
         return redirect(url_for("index"))
 
+    @app.template_filter("nice_date")
+    def nice_date_filter(value):
+        return nice_date(value, g.get("today"))
+
+    @app.template_filter("days_overdue")
+    def days_overdue(value):
+        try:
+            return (g.today - date.fromisoformat(value)).days
+        except (TypeError, ValueError):
+            return 0
+
     def list_state(params):
         view = params.get("view", "all")
         if view not in ("all", "followups", "archived"):
@@ -380,17 +413,21 @@ def create_app(test_config=None):
 
     @app.get("/")
     def index():
-        state = list_state(request.args)
+        return render_index(request.args)
+
+    def render_index(args, draft=None, status=200):
+        state = list_state(args)
         view, query, stage, layout = (state[key] for key in ("view", "q", "stage", "layout"))
-        today = date.today().isoformat()
+        today = g.today.isoformat()
         where = "workspace=? AND archived=?"
         params = [g.workspace, int(view == "archived")]
         if view == "followups":
             where += " AND " + due_filter
             params.append(today)
+        search = """ AND instr(casefold(first_name || ' ' || last_name || ' ' || company
+                     || ' ' || position || ' ' || email || ' ' || notes), ?) > 0"""
         if query:
-            where += """ AND instr(casefold(first_name || ' ' || last_name || ' ' || company
-                         || ' ' || position || ' ' || email || ' ' || notes), ?) > 0"""
+            where += search
             params.append(query.casefold())
         connection = db()
         stage_counts = dict.fromkeys(STAGES, 0)
@@ -407,7 +444,8 @@ def create_app(test_config=None):
         if view == "followups":
             order = "follow_up, " + order
         contacts = connection.execute(f"""
-            SELECT id, first_name, last_name, email, company, position, url, connected_on, stage, follow_up, source
+            SELECT id, first_name, last_name, email, company, position, url, connected_on, stage, follow_up, source,
+                   substr(notes, 1, 300) AS notes
             FROM contacts WHERE {where} ORDER BY {order} LIMIT ? OFFSET ?
         """, (*params, per_page, offset)).fetchall()
         stats = connection.execute(f"""
@@ -419,12 +457,29 @@ def create_app(test_config=None):
                    count(CASE WHEN source='Sample' THEN 1 END) AS has_demo
             FROM contacts WHERE workspace=?
         """, (today, g.workspace)).fetchone()
-        selected = get_contact(request.args["person"]) if request.args.get("person") else None
+        upcoming, upcoming_total = [], 0
+        if view == "followups":
+            upcoming_where = "workspace=? AND archived=0 AND stage != 'Hired' AND follow_up > ? AND follow_up <= ?"
+            upcoming_params = [g.workspace, today, (g.today + timedelta(days=7)).isoformat()]
+            if query:
+                upcoming_where += search
+                upcoming_params.append(query.casefold())
+            if stage:
+                upcoming_where += " AND stage=?"
+                upcoming_params.append(stage)
+            upcoming = connection.execute(f"""
+                SELECT id, first_name, last_name, company, position, stage, follow_up FROM contacts
+                WHERE {upcoming_where} ORDER BY follow_up, first_name, last_name, id LIMIT 50
+            """, upcoming_params).fetchall()
+            upcoming_total = connection.execute(f"SELECT COUNT(*) FROM contacts WHERE {upcoming_where}",
+                                                upcoming_params).fetchone()[0]
+        selected = get_contact(args["person"]) if args.get("person") else None
         return render_template("index.html", contacts=contacts, selected=selected, stages=STAGES,
                                view=view, query=query, stage=stage, layout=layout, today=today,
                                filtered_count=filtered_count, stage_counts=stage_counts,
-                               page=page, pages=pages, offset=offset,
-                               has_contacts=bool(stats["total"] or stats["archived_count"]), **dict(stats))
+                               page=page, pages=pages, offset=offset, upcoming=upcoming, upcoming_total=upcoming_total,
+                               draft=draft, log_mode=bool(args.get("log")),
+                               has_contacts=bool(stats["total"] or stats["archived_count"]), **dict(stats)), status
 
     @app.post("/contacts")
     def add_contact():
@@ -468,6 +523,65 @@ def create_app(test_config=None):
         db().commit()
         flash("Connection restored." if contact["archived"] else "Connection archived. Find it in Archive.", "success")
         return redirect(url_for("index", **list_state(request.args)))
+
+    def next_follow_up(choice, contact):
+        if choice in SNOOZE_DAYS:
+            return (g.today + timedelta(days=SNOOZE_DAYS[choice])).isoformat()
+        if choice == "none":
+            return ""
+        if choice == "date":
+            try:
+                return date.fromisoformat(request.form.get("next_date", "")).isoformat()
+            except ValueError:
+                raise ValueError("Pick a valid follow-up date.") from None
+        if choice in ("", "keep"):
+            return contact["follow_up"]
+        raise ValueError("Choose when to follow up next.")
+
+    def follow_up_message(name, follow_up):
+        return f"{name} is off your follow-ups for now." if not follow_up else f"Next follow-up with {name}: {nice_date(follow_up, g.today)}."
+
+    @app.post("/contacts/<contact_id>/log")
+    def log_conversation(contact_id):
+        contact = get_contact(contact_id)
+        state = list_state(request.args)
+        note = request.form.get("note", "").strip()
+        stage = request.form.get("stage") or contact["stage"]
+        entry = f"{nice_date(g.today.isoformat())}, {g.today.year} — {note}" if note else ""
+        try:
+            follow_up = next_follow_up(request.form.get("next", "keep"), contact)
+            if stage not in STAGES:
+                raise ValueError("Choose a valid recruiting stage.")
+            if not note and follow_up == contact["follow_up"] and stage == contact["stage"]:
+                raise ValueError("Write a quick note or choose a next follow-up.")
+            if entry and len(contact["notes"]) + len(entry) + 2 > 20000:
+                raise ValueError("Notes are too long. Trim older notes in Edit details first.")
+        except ValueError as error:
+            draft = {"note": note, "next": request.form.get("next", "keep"), "next_date": request.form.get("next_date", ""),
+                     "stage": stage, "error": str(error)}
+            return render_index({**{k: str(v) for k, v in state.items()}, "person": contact_id, "log": "1"}, draft, 400)
+        db().execute("UPDATE contacts SET notes=CASE WHEN ?='' THEN notes WHEN notes='' THEN ? ELSE ? || char(10) || char(10) || notes END, "
+                     "follow_up=?, stage=?, updated_at=CURRENT_TIMESTAMP WHERE id=? AND workspace=?",
+                     (entry, entry, entry, follow_up, stage, contact_id, g.workspace))
+        db().commit()
+        name = f"{contact['first_name']} {contact['last_name']}".strip()
+        flash(("Note saved. " if note else "") + follow_up_message(name, follow_up), "success")
+        return redirect(url_for("index", **state))
+
+    @app.post("/contacts/<contact_id>/follow-up")
+    def reschedule(contact_id):
+        contact = get_contact(contact_id)
+        state = list_state(request.args)
+        try:
+            follow_up = next_follow_up(request.form.get("next", ""), contact)
+        except ValueError as error:
+            flash(str(error), "error")
+            return redirect(url_for("index", **state))
+        db().execute("UPDATE contacts SET follow_up=?, updated_at=CURRENT_TIMESTAMP WHERE id=? AND workspace=?",
+                     (follow_up, contact_id, g.workspace))
+        db().commit()
+        flash(follow_up_message(f"{contact['first_name']} {contact['last_name']}".strip(), follow_up), "success")
+        return redirect(url_for("index", **state))
 
     @app.post("/contacts/stage")
     def move_contacts():
@@ -645,7 +759,7 @@ def create_app(test_config=None):
         for first, last, company, position, stage, offset, notes in examples:
             insert(clean_contact(dict(first_name=first, last_name=last, company=company,
                                       position=position, stage=stage, notes=notes,
-                                      follow_up=(date.today() + timedelta(days=offset)).isoformat() if offset is not None else "")), "Sample")
+                                      follow_up=(g.today + timedelta(days=offset)).isoformat() if offset is not None else "")), "Sample")
         db().commit()
         flash("Sample connections added. These are fictional people; remove them whenever you're ready.", "success")
         return redirect(url_for("index"))
