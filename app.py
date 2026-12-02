@@ -447,11 +447,13 @@ def create_app(test_config=None):
         except ValueError as error:
             flash(str(error), "error")
             return redirect(url_for("index", person=contact_id, **state))
-        for field in FIELDS:
+        if contact["stage"] == request.form.get("original_stage"):
+            del contact["stage"]
+        for field in contact:
             if normalize_line_endings(contact[field]) == normalize_line_endings(previous[field]):
                 contact[field] = previous[field]
-        db().execute(f"UPDATE contacts SET {','.join(k + '=?' for k in FIELDS)}, updated_at=CURRENT_TIMESTAMP WHERE id=? AND workspace=?",
-                     (*(contact[k] for k in FIELDS), contact_id, g.workspace))
+        db().execute(f"UPDATE contacts SET {','.join(k + '=?' for k in contact)}, updated_at=CURRENT_TIMESTAMP WHERE id=? AND workspace=?",
+                     (*contact.values(), contact_id, g.workspace))
         db().commit()
         flash("Changes saved.", "success")
         return redirect(url_for("index", person=contact_id, **state))

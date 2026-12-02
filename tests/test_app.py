@@ -500,6 +500,23 @@ def test_bulk_stage_move_updates_only_active_selected_workspace_contacts(client,
     assert all(rows[name]["stage"] == "Prospect" for name in ("Unselected", "Archived", "Other workspace"))
 
 
+def test_stale_drawer_preserves_bulk_move_unless_stage_was_edited(client, app):
+    post(client, "/contacts", {"first_name": "Test"})
+    contact = records(app)[0]
+    drawer = client.get("/", query_string={"person": contact["id"]}).data
+    assert b'<input type="hidden" name="original_stage" value="Prospect">' in drawer
+    post(client, "/contacts/stage", {"contact_id": contact["id"], "target_stage": "Screening"})
+
+    path = f'/contacts/{contact["id"]}'
+    form = {**contact, "original_stage": "Prospect", "notes": "New notes"}
+    assert b"Changes saved." in post(client, path, form).data
+    updated = records(app)[0]
+    assert (updated["stage"], updated["notes"]) == ("Screening", "New notes")
+
+    assert b"Changes saved." in post(client, path, {**form, "stage": "Contacted"}).data
+    assert records(app)[0]["stage"] == "Contacted"
+
+
 def test_drawer_stage_edit_preserves_multiline_fields_and_results_context(client, app):
     post(client, "/contacts", {"first_name": "Test", "company": "Acme\nLab",
                                "position": "Engineer\nPlatform", "notes": "One\nTwo"})
