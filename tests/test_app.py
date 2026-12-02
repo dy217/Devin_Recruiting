@@ -211,7 +211,10 @@ def test_private_preparation_and_one_use_activation(app, tmp_path):
     assert owner.get(link).status_code == 200
     assert owner.head(link).status_code == 200
     assert owner.get(link).status_code == 200
+    post(owner, "/contacts", {"first_name": "Existing", "last_name": "Work", "notes": "Keep my notes", "stage": "Screening"})
     assert b"Prepared Contact" in post(owner, link).data
+    assert b"Existing Work" in owner.get("/").data
+    assert b"Keep my notes" in owner.get("/export").data
     other = app.test_client()
     assert other.get(link).status_code == 404
     assert b"Prepared Contact" not in other.get("/").data

@@ -301,6 +301,11 @@ def create_app(test_config=None):
         result = db().execute("DELETE FROM workspace_invites WHERE token_hash=?", (token_hash,))
         if result.rowcount != 1:
             abort(400, "This workspace has already been opened.")
+        # Keep any contacts already created in this browser instead of stranding
+        # their only workspace credential when activating the imported network.
+        destination = hashlib.sha256(invite["workspace"].encode()).hexdigest()
+        if destination != g.workspace:
+            db().execute("UPDATE contacts SET workspace=? WHERE workspace=?", (destination, g.workspace))
         db().commit()
         session["workspace"] = invite["workspace"]
         session["csrf"] = secrets.token_hex(32)
