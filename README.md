@@ -1,6 +1,6 @@
 # Relay — LinkedIn recruiting tracker
 
-This is for new use cases for Recruiting via Devin Bot.
+Recruiting use cases in Devin.
 
 A focused personal recruiting workspace for the connections you already know.
 Import LinkedIn's connections CSV or Apple Numbers file, search your network, track six recruiting
