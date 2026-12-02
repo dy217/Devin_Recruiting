@@ -1,5 +1,6 @@
 import csv
 import io
+import json
 import sqlite3
 from datetime import date, timedelta
 
@@ -143,6 +144,131 @@ def test_export_import_round_trip_and_formula_protection(client, app):
     copied = records(app)[1]
     for key in ("first_name", "last_name", "stage", "follow_up", "notes", "archived"):
         assert copied[key] == records(app)[0][key]
+
+
+def test_backup_restores_every_record_after_duplicate_profile_edit_and_cookie_clear(client, app):
+    post(client, "/sample")
+    first = {
+        "first_name": "Rhea", "last_name": "Fictional", "stage": "Offer",
+        "email": "rhea@example.com", "url": "https://www.linkedin.com/in/rhea-synthetic",
+        "follow_up": "2026-12-31", "notes": "'=Keep the apostrophe\nAnd the next line",
+    }
+    post(client, "/contacts", first)
+    post(client, "/contacts", {"first_name": "Dara"})
+    dara = next(contact for contact in records(app) if contact["first_name"] == "Dara")
+    post(client, f'/contacts/{dara["id"]}', {**first, "first_name": "Dara"})
+    post(client, f'/contacts/{dara["id"]}/archive')
+    backup = client.get("/backup")
+    assert backup.headers["Content-Disposition"] == 'attachment; filename="relay-backup.json"'
+    expected = sorted(backup.json["contacts"], key=lambda contact: contact["first_name"])
+    assert len(expected) == 9
+    archived = next(contact for contact in expected if contact["first_name"] == "Dara")
+    assert archived["archived"] == 1
+    assert archived["notes"] == first["notes"]
+
+    client.delete_cookie(app.config["SESSION_COOKIE_NAME"])
+    empty = client.get("/")
+    assert b"Restore a backup" in empty.data
+    assert b"Rhea Fictional" not in empty.data
+    response = post(client, "/backup/restore", {"file": (io.BytesIO(backup.data), "relay-backup.json")})
+    assert b"Restored 9 connections from your backup." in response.data
+    copied = client.get("/backup").json["contacts"]
+    assert sorted(copied, key=lambda contact: contact["first_name"]) == expected
+    assert len(records(app)) == 18
+    post(client, "/sample/clear")
+    assert sorted(c["first_name"] for c in client.get("/backup").json["contacts"]) == ["Dara", "Rhea"]
+
+
+def test_backup_restore_is_atomic_and_never_overwrites(client, app):
+    post(client, "/contacts", {"first_name": "New"})
+    backup = client.get("/backup")
+    other = app.test_client()
+    other.get("/")
+    invalid = backup.json
+    invalid["contacts"].append(dict(invalid["contacts"][0], stage="Incorrect"))
+    response = post(other, "/backup/restore", {"file": (io.BytesIO(json.dumps(invalid).encode()), "bad.json")})
+    assert b"Connection 2 is invalid. Nothing was restored." in response.data
+    assert len(records(app)) == 1
+    post(other, "/contacts", {"first_name": "Existing"})
+    response = post(other, "/backup/restore", {"file": (io.BytesIO(backup.data), "relay-backup.json")})
+    assert b"Restore into an empty workspace." in response.data
+    assert [row["first_name"] for row in records(app)] == ["New", "Existing"]
+
+
+def test_backup_restores_maximum_length_profile_url_after_normalization(client, app):
+    prefix = "http://linkedin.com/in/"
+    slug = "x" * (1000 - len(prefix))
+    response = post(client, "/contacts", {"first_name": "Long URL", "url": prefix + slug})
+    assert b"Connection added." in response.data
+    backup = client.get("/backup")
+    expected_url = "https://www.linkedin.com/in/" + slug
+    assert backup.json["contacts"][0]["url"] == expected_url
+    assert len(expected_url) == 1005
+
+    other = app.test_client()
+    other.get("/")
+    response = post(other, "/backup/restore", {"file": (io.BytesIO(backup.data), "relay-backup.json")})
+    assert b"Restored 1 connection" in response.data
+    assert other.get("/backup").json == backup.json
+
+
+def test_backup_restores_duplicate_profiles_brought_together_by_activation(client, app, tmp_path):
+    url = "https://www.linkedin.com/in/fictional-activation"
+    source = tmp_path / "prepared.csv"
+    source.write_text("First Name,Last Name,URL,Company\n"
+                      f"Rhea,Fictional,{url},Prepared Company\n")
+    invite = tmp_path / "private-access.md"
+    result = app.test_cli_runner().invoke(args=[
+        "prepare", str(source), "--base-url", "https://relay.example", "--output", str(invite),
+    ])
+    assert result.exit_code == 0, result.output
+    link = "/open/" + invite.read_text().split("/open/", 1)[1].split(")", 1)[0]
+    post(client, "/contacts", {
+        "first_name": "Rhea", "last_name": "Fictional", "url": url,
+        "company": "Browser Company", "stage": "Offer", "follow_up": "2026-12-31",
+        "notes": "Fictional interview\nDiscussed next steps",
+    })
+    contact = next(row for row in records(app) if row["source"] == "Manual")
+    post(client, f'/contacts/{contact["id"]}/archive')
+
+    assert b"Your imported connections are ready." in post(client, link).data
+    backup = client.get("/backup")
+    contacts = {row["source"]: row for row in backup.json["contacts"]}
+    assert len(backup.json["contacts"]) == 2
+    assert contacts["Manual"]["url"] == contacts["LinkedIn import"]["url"] == url
+    assert contacts["Manual"]["notes"] == "Fictional interview\nDiscussed next steps"
+    assert contacts["Manual"]["stage"] == "Offer"
+    assert contacts["Manual"]["follow_up"] == "2026-12-31"
+    assert contacts["Manual"]["archived"] == 1
+    assert contacts["LinkedIn import"]["company"] == "Prepared Company"
+
+    other = app.test_client()
+    other.get("/")
+    response = post(other, "/backup/restore", {"file": (io.BytesIO(backup.data), "relay-backup.json")})
+    assert b"Restored 2 connections" in response.data
+    restored = other.get("/backup").json["contacts"]
+    assert len(restored) == 2
+    assert {row["source"]: row for row in restored} == contacts
+
+
+def test_backup_download_and_restore_share_the_same_file_size_limit(client, app):
+    post(client, "/contacts", {"first_name": "Sized", "notes": "x" * 1000})
+    file = client.get("/backup").data
+    app.config.update(MAX_CONTENT_LENGTH=512, MAX_BACKUP_SIZE=len(file))
+    assert client.get("/backup").data == file
+    other = app.test_client()
+    assert b"Restore a backup" in other.get("/").data
+    response = post(other, "/backup/restore", {"file": (io.BytesIO(file + b" "), "oversized.json")})
+    assert b"This backup is too large to restore." in response.data
+    assert len(records(app)) == 1
+    assert b"Restored 1 connection" in post(
+        other, "/backup/restore", {"file": (io.BytesIO(file), "relay-backup.json")}
+    ).data
+    app.config["MAX_BACKUP_SIZE"] = len(file) - 1
+    download = client.get("/backup")
+    assert "Content-Disposition" not in download.headers
+    response = client.get(download.location)
+    assert b"No file was downloaded. Keep your cookies" in response.data
 
 
 def test_validation_xss_and_large_file(client, app):
