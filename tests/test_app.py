@@ -461,6 +461,15 @@ def test_pagination_covers_all_contacts(client, app):
     assert b"1\xe2\x80\x9360 of 125 connections" in client.get("/?layout=board").data
 
 
+def test_page_jump_accepts_whole_number_decimals_but_not_junk(client):
+    lines = ["First Name,Last Name"] + [f"Person{i:03},Example" for i in range(51)]
+    post(client, "/import", {"file": (io.BytesIO("\n".join(lines).encode()), "synthetic.csv")})
+    for page in ("2.0", "2.00"):
+        assert "51–51 of 51 connections".encode() in client.get("/", query_string={"page": page}).data
+    for page in ("2.5", "2junk", "2_0", "NaN"):
+        assert "1–50 of 51 connections".encode() in client.get("/", query_string={"page": page}).data
+
+
 def test_search_across_large_workspace_keeps_unicode_and_stage_counts(client, app):
     lines = ["First Name,Last Name,Company,Stage,Notes"]
     lines += [f"Person{i:04},Example,Acme,Prospect," for i in range(4500)]

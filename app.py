@@ -5,6 +5,7 @@ import hashlib
 import io
 import json
 import os
+import re
 import secrets
 import sqlite3
 import tempfile
@@ -367,8 +368,9 @@ def create_app(test_config=None):
         if view not in ("all", "followups", "archived"):
             view = "all"
         stage = params.get("stage", "")
+        page_number = re.fullmatch(r"([+-]?[0-9]+)(?:\.0+)?", params.get("page", "1").strip())
         try:
-            page = max(1, int(params.get("page", "1")))
+            page = max(1, int(page_number[1])) if page_number else 1
         except ValueError:
             page = 1
         return dict(view=view, q=params.get("q", "").strip(), stage=stage if stage in STAGES else "",
