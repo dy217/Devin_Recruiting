@@ -144,6 +144,22 @@ def test_reimport_skips_conflicting_identities(client, app):
     assert records(app) == original
 
 
+@pytest.mark.parametrize("reverse", [False, True])
+def test_reimport_rejects_an_email_claimed_by_distinct_profiles(client, app, reverse):
+    header = b"First Name,Last Name,URL,Email Address,Company\n"
+    initial = header + b"Ava,Fable,https://www.linkedin.com/in/ava,ava@example.test,Old Lab\n"
+    post(client, "/import", {"file": (io.BytesIO(initial), "Connections.csv")})
+    original = records(app)
+    rows = [
+        b"Ava,Fable,https://www.linkedin.com/in/ava,shared@example.test,New Lab\n",
+        b"Rin,Invented,https://www.linkedin.com/in/rin,shared@example.test,Ink Studio\n",
+    ]
+    raw = header + b"".join(reversed(rows) if reverse else rows)
+    response = post(client, "/import", {"file": (io.BytesIO(raw), "Connections.csv")})
+    assert b"Skipped 2 with conflicting profiles or emails." in response.data
+    assert records(app) == original
+
+
 @pytest.mark.parametrize("raw", [b"not,a,connections,file", b"\xff\xfe", b'First Name,Last Name\n"unterminated,field', b"First Name,Last Name\n,\n"])
 def test_bad_imports_are_friendly_and_atomic(client, app, raw):
     response = post(client, "/import", {"file": (io.BytesIO(raw), "bad.csv")})

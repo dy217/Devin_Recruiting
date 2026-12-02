@@ -449,6 +449,13 @@ def create_app(test_config=None):
         except ValueError as error:
             flash(str(error), "error")
             return redirect(url_for("index", dialog="import"))
+        urls_by_email = {}
+        if not is_backup:
+            for contact in contacts:
+                if contact["email"] and contact["url"]:
+                    urls_by_email.setdefault(contact["email"], set()).add(contact["url"].casefold())
+        disputed_emails = {email for email, urls in urls_by_email.items() if len(urls) > 1}
+
         connection = db()
         connection.execute("BEGIN IMMEDIATE")
         existing = {}
@@ -459,6 +466,9 @@ def create_app(test_config=None):
         imported = updated = duplicates = conflicts = 0
         seen_keys, matched_ids = set(), set()
         for contact in contacts:
+            if contact["email"] in disputed_emails:
+                conflicts += 1
+                continue
             contact_keys = identity_keys(contact)
             matches = {row_id: row for key in contact_keys for row_id, row in existing.get(key, {}).items()}
             if is_backup and matches:
