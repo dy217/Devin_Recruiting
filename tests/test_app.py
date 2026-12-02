@@ -560,6 +560,22 @@ def test_stage_edit_accepts_multiline_fields_at_character_limit(client, app):
     assert (updated["stage"], updated["notes"], updated["position"]) == ("Contacted", notes, position)
 
 
+def test_editor_keeps_result_page_and_shows_feedback(client):
+    lines = ["First Name,Last Name,Company"] + [f"Person{i:03},Example,Acme" for i in range(65)]
+    post(client, "/import", {"file": (io.BytesIO("\n".join(lines).encode()), "synthetic.csv")})
+    listing = client.get("/?q=Acme&page=2").data
+    for css_class in (b"person-link", b"icon-button"):
+        href = listing.split(b'class="' + css_class + b'" href="', 1)[1].split(b'"', 1)[0]
+        assert b"q=Acme" in href and b"page=2" in href
+    detail = client.get(href.decode().replace("&amp;", "&")).data.split(b'<section class="drawer"', 1)[1]
+    close = detail.split(b'class="icon-button" href="', 1)[1].split(b'"', 1)[0]
+    assert b"q=Acme" in close and b"page=2" in close
+
+    response = post(client, "/contacts", {"first_name": "Juniper", "last_name": "Example"})
+    page, editor = response.data.split(b'<section class="drawer"', 1)
+    assert b"Connection added." not in page and b"Connection added." in editor
+
+
 def test_private_preparation_and_one_use_activation(app, tmp_path):
     source = tmp_path / "synthetic.csv"
     source.write_text("First Name,Last Name\nPrepared,Contact\nPrepared,Contact\n")
