@@ -295,7 +295,7 @@ def create_app(test_config=None):
                               (token_hash, date.today().isoformat())).fetchone()
         if not invite:
             return render_template("error.html", message="This private access link has expired or was already used. If you activated it, open Relay in the same browser."), 404
-        if request.method == "GET":
+        if request.method != "POST":
             return render_template("open.html")
         # Consume atomically, so a link can never claim two browsers concurrently.
         result = db().execute("DELETE FROM workspace_invites WHERE token_hash=?", (token_hash,))

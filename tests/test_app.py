@@ -209,6 +209,8 @@ def test_private_preparation_and_one_use_activation(app, tmp_path):
     assert b"Open my workspace" in owner.get(link).data
     # GETs (including scanners) do not consume the link.
     assert owner.get(link).status_code == 200
+    assert owner.head(link).status_code == 200
+    assert owner.get(link).status_code == 200
     assert b"Prepared Contact" in post(owner, link).data
     other = app.test_client()
     assert other.get(link).status_code == 404
