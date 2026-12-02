@@ -471,9 +471,6 @@ def create_app(test_config=None):
         imported = updated = duplicates = conflicts = 0
         seen_keys, matched_ids = set(), set()
         for contact in contacts:
-            if contact["email"].casefold() in disputed_emails:
-                conflicts += 1
-                continue
             contact_keys = identity_keys(contact)
             matches = {row_id: row for key in contact_keys for row_id, row in existing.get(key, {}).items()}
             if is_backup and matches:
@@ -483,6 +480,10 @@ def create_app(test_config=None):
                 conflicts += 1
                 continue
             row = next(iter(matches.values()), None)
+            if contact["email"].casefold() in disputed_emails:
+                if row is None or not contact["url"] or not contact_keys <= identity_keys(row):
+                    conflicts += 1
+                    continue
             if row is not None and row["url"] and contact["url"] and row["url"].casefold() != contact["url"].casefold():
                 conflicts += 1
                 continue

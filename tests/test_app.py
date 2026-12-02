@@ -160,6 +160,26 @@ def test_reimport_rejects_an_email_claimed_by_distinct_profiles(client, app, rev
     assert records(app) == original
 
 
+@pytest.mark.parametrize("reverse", [False, True])
+def test_reimport_refreshes_the_saved_owner_of_a_disputed_email(client, app, reverse):
+    header = b"First Name,Last Name,URL,Email Address,Company,Position\n"
+    initial = header + b"Ava,Fable,https://www.linkedin.com/in/ava,ava@example.test,Old Lab,Engineer\n"
+    post(client, "/import", {"file": (io.BytesIO(initial), "Connections.csv")})
+    original, = records(app)
+    rows = [
+        b"Ava,Fable,https://www.linkedin.com/in/ava,ava@example.test,New Lab,Staff Engineer\n",
+        b"Rin,Invented,https://www.linkedin.com/in/rin,ava@example.test,Ink Studio,Designer\n",
+    ]
+    raw = header + b"".join(reversed(rows) if reverse else rows)
+    response = post(client, "/import", {"file": (io.BytesIO(raw), "Connections.csv")})
+    refreshed, = records(app)
+    assert refreshed["company"] == "New Lab"
+    assert refreshed["position"] == "Staff Engineer"
+    assert refreshed["id"] == original["id"]
+    assert b"Imported 0 connections. Updated 1." in response.data
+    assert b"Skipped 1 with conflicting profiles or emails." in response.data
+
+
 def test_reimport_does_not_split_a_profile_when_the_file_also_uses_its_old_email(client, app):
     header = b"First Name,Last Name,URL,Email Address,Company\n"
     initial = header + b"Ava,Fable,https://www.linkedin.com/in/ava,old@example.test,Old Lab\n"
