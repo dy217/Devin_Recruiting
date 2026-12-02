@@ -49,13 +49,22 @@ asks for your LinkedIn credentials.
   for local HTTP. Every write checks a CSRF token and scopes queries to the
   current workspace. Pages are not cached. External profiles are restricted to
   LinkedIn URLs, and user content is escaped.
-- **Export** downloads all your contacts, including archived records, notes,
-  stages, and follow-up dates. CSV formulas are escaped for spreadsheet safety.
-  You can import the backup into an empty workspace. Imports into an existing
-  workspace skip duplicates rather than applying updates.
-- Clearing cookies or changing browsers creates a new workspace. **Export a
-  backup first** if you need to move data. To back up the complete server, stop
-  it and copy the entire data directory (including `session.key`).
+- **Backups → Download backup (.json)** saves your pipeline, including archived
+  records, notes, stages, and follow-up dates. The file contains private contact
+  data. Keep it somewhere safe and download a new copy after important changes.
+- Clearing cookies or changing browsers opens an empty workspace; it doesn't
+  delete old data from the server, but Relay can't automatically reconnect to
+  the old workspace without its cookie. Choose **Restore a backup** in the empty
+  workspace to recover the data in your last download. Restoring never
+  overwrites existing connections. Relay refuses to download a JSON backup that
+  exceeds the 64 MB restore limit. In that case keep the current browser
+  cookies and ask the server administrator to create a full server backup. To
+  back up the complete server, stop it and copy the entire data directory
+  (including `session.key`).
+- **Export spreadsheet CSV** is for spreadsheets and escapes formulas. Older
+  Relay CSV exports can still be used through **Import connections**, which
+  skips duplicates without updating your existing records. Use the JSON backup
+  for an exact copy of the pipeline.
 - Archive is reversible. Sample removal deletes only fictional sample records.
   Follow-ups show today and overdue contacts, excluding archived and hired people.
   Dates use the server's calendar date. No email reminders are sent.

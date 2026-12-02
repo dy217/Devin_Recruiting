@@ -3,6 +3,7 @@
 import csv
 import hashlib
 import io
+import json
 import os
 import secrets
 import sqlite3
@@ -24,6 +25,7 @@ FIELDS = ("first_name", "last_name", "email", "company", "position", "url",
           "connected_on", "stage", "follow_up", "notes")
 HEADERS = ("First Name", "Last Name", "Email Address", "Company", "Position", "URL",
            "Connected On", "Stage", "Follow Up", "Notes", "Archived")
+BACKUP_FORMAT = "relay-backup-v1"
 
 
 def profile_url(value):
@@ -69,6 +71,34 @@ def identity_keys(contact):
     if not keys:
         keys.add(("name", *(contact[k].casefold() for k in ("first_name", "last_name", "company"))))
     return keys
+
+
+def read_backup(raw):
+    try:
+        backup = json.loads(raw.decode("utf-8"))
+    except (ValueError, RecursionError):
+        raise ValueError("This file isn't a readable Relay backup. Choose the original .json backup.") from None
+    if not isinstance(backup, dict) or backup.get("format") != BACKUP_FORMAT:
+        raise ValueError("This file isn't a supported Relay backup. Older Relay CSV exports go under Import connections.")
+    rows = backup.get("contacts")
+    if not isinstance(rows, list) or not rows:
+        raise ValueError("This backup doesn't contain any connections to restore.")
+    contacts = []
+    for row_number, row in enumerate(rows, 1):
+        try:
+            if (not isinstance(row, dict) or not all(isinstance(row.get(key), str) for key in FIELDS)
+                    or type(row.get("archived")) is not int or row["archived"] not in (0, 1)
+                    or row.get("source") not in ("Manual", "LinkedIn import", "Sample")):
+                raise ValueError
+            for key in FIELDS:
+                row[key].encode("utf-8")
+            if row["url"] in ("https://www.linkedin.com/in", "https://www.linkedin.com/pub"):
+                row = dict(row, url=row["url"] + "/")
+            contact = clean_contact(row)
+        except ValueError:
+            raise ValueError(f"Connection {row_number:,} is invalid. Nothing was restored. Try the original backup file.") from None
+        contacts.append(dict(contact, archived=row["archived"], source=row["source"]))
+    return contacts
 
 
 def read_connections(raw):
@@ -166,6 +196,7 @@ def create_app(test_config=None):
     app.config.update(
         SECRET_KEY=key_file.read_text(), DATABASE=str(data_dir / "relay.sqlite3"),
         MAX_CONTENT_LENGTH=4 * 1024 * 1024, SESSION_COOKIE_HTTPONLY=True,
+        MAX_BACKUP_SIZE=64 * 1024 * 1024,
         SESSION_COOKIE_SAMESITE="None" if os.environ.get("RELAY_SECURE_COOKIE", "0") == "1" else "Lax",
         PERMANENT_SESSION_LIFETIME=timedelta(days=365),
         SESSION_COOKIE_SECURE=os.environ.get("RELAY_SECURE_COOKIE", "0") == "1",
@@ -210,6 +241,8 @@ def create_app(test_config=None):
     def workspace():
         if request.path.startswith("/static/"):
             return
+        if request.endpoint == "restore_backup":
+            request.max_content_length = app.config["MAX_BACKUP_SIZE"] + 64 * 1024
         session.permanent = True
         if "workspace" not in session:
             session["workspace"] = secrets.token_hex(32)
@@ -435,6 +468,48 @@ def create_app(test_config=None):
         response.headers["Content-Disposition"] = 'attachment; filename="relay-connections.csv"'
         return response
 
+    @app.get("/backup")
+    def download_backup():
+        rows = db().execute(
+            "SELECT * FROM contacts WHERE workspace=? ORDER BY created_at, id", (g.workspace,)
+        )
+        contacts = [{key: row[key] for key in (*FIELDS, "archived", "source")} for row in rows]
+        if not contacts:
+            return backup_error("This workspace has no connections to back up.")
+        response = app.json.response(format=BACKUP_FORMAT, contacts=contacts)
+        if response.content_length > app.config["MAX_BACKUP_SIZE"]:
+            return backup_error("This workspace is too large for a restorable download. No file was downloaded. Keep your cookies and ask the server administrator for a full server backup.")
+        response.headers["Content-Disposition"] = 'attachment; filename="relay-backup.json"'
+        return response
+
+    @app.post("/backup/restore")
+    def restore_backup():
+        file = request.files.get("file")
+        try:
+            if not file or not file.filename:
+                raise ValueError("Choose a Relay .json backup to restore.")
+            limit = app.config["MAX_BACKUP_SIZE"]
+            raw = file.read(limit + 1)
+            if len(raw) > limit:
+                raise ValueError("This backup is too large to restore.")
+            contacts = read_backup(raw)
+            connection = db()
+            with connection:
+                connection.execute("BEGIN IMMEDIATE")
+                if connection.execute("SELECT 1 FROM contacts WHERE workspace=?", (g.workspace,)).fetchone():
+                    raise ValueError("Restore into an empty workspace. Open Relay in a private window or another browser.")
+                for contact in contacts:
+                    insert(contact, contact["source"])
+        except ValueError as error:
+            return backup_error(str(error))
+        count = len(contacts)
+        flash(f"Restored {count:,} connection{'s' if count != 1 else ''} from your backup.", "success")
+        return redirect(url_for("index"))
+
+    def backup_error(message):
+        flash(message, "backup-error")
+        return redirect(url_for("index", dialog="backup"))
+
     @app.post("/sample")
     def sample():
         if db().execute("SELECT 1 FROM contacts WHERE workspace=?", (g.workspace,)).fetchone():
@@ -465,6 +540,8 @@ def create_app(test_config=None):
 
     @app.errorhandler(413)
     def too_large(error):
+        if request.endpoint == "restore_backup":
+            return backup_error("This backup is too large to restore.")
         return render_template("error.html", message="This file is too large. Choose a CSV smaller than 4 MB."), 413
 
     @app.errorhandler(400)

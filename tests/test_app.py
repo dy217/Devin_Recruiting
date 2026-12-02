@@ -1,5 +1,6 @@
 import csv
 import io
+import json
 import sqlite3
 from datetime import date, timedelta
 
@@ -143,6 +144,75 @@ def test_export_import_round_trip_and_formula_protection(client, app):
     copied = records(app)[1]
     for key in ("first_name", "last_name", "stage", "follow_up", "notes", "archived"):
         assert copied[key] == records(app)[0][key]
+
+
+def test_backup_restores_every_record_after_duplicate_profile_edit_and_cookie_clear(client, app):
+    post(client, "/sample")
+    first = {
+        "first_name": "Rhea", "last_name": "Fictional", "stage": "Offer",
+        "email": "rhea@example.com", "url": "https://www.linkedin.com/in/rhea-synthetic",
+        "follow_up": "2026-12-31", "notes": "'=Keep the apostrophe\nAnd the next line",
+    }
+    post(client, "/contacts", first)
+    post(client, "/contacts", {"first_name": "Dara"})
+    dara = next(contact for contact in records(app) if contact["first_name"] == "Dara")
+    post(client, f'/contacts/{dara["id"]}', {**first, "first_name": "Dara"})
+    post(client, f'/contacts/{dara["id"]}/archive')
+    backup = client.get("/backup")
+    assert backup.headers["Content-Disposition"] == 'attachment; filename="relay-backup.json"'
+    expected = sorted(backup.json["contacts"], key=lambda contact: contact["first_name"])
+    assert len(expected) == 9
+    archived = next(contact for contact in expected if contact["first_name"] == "Dara")
+    assert archived["archived"] == 1
+    assert archived["notes"] == first["notes"]
+
+    client.delete_cookie(app.config["SESSION_COOKIE_NAME"])
+    empty = client.get("/")
+    assert b"Restore a backup" in empty.data
+    assert b"Rhea Fictional" not in empty.data
+    response = post(client, "/backup/restore", {"file": (io.BytesIO(backup.data), "relay-backup.json")})
+    assert b"Restored 9 connections from your backup." in response.data
+    copied = client.get("/backup").json["contacts"]
+    assert sorted(copied, key=lambda contact: contact["first_name"]) == expected
+    assert len(records(app)) == 18
+    post(client, "/sample/clear")
+    assert sorted(c["first_name"] for c in client.get("/backup").json["contacts"]) == ["Dara", "Rhea"]
+
+
+def test_backup_restore_is_atomic_and_never_overwrites(client, app):
+    post(client, "/contacts", {"first_name": "New"})
+    backup = client.get("/backup")
+    other = app.test_client()
+    other.get("/")
+    invalid = backup.json
+    invalid["contacts"].append(dict(invalid["contacts"][0], stage="Incorrect"))
+    response = post(other, "/backup/restore", {"file": (io.BytesIO(json.dumps(invalid).encode()), "bad.json")})
+    assert b"Connection 2 is invalid. Nothing was restored." in response.data
+    assert len(records(app)) == 1
+    post(other, "/contacts", {"first_name": "Existing"})
+    response = post(other, "/backup/restore", {"file": (io.BytesIO(backup.data), "relay-backup.json")})
+    assert b"Restore into an empty workspace." in response.data
+    assert [row["first_name"] for row in records(app)] == ["New", "Existing"]
+
+
+def test_backup_download_and_restore_share_the_same_file_size_limit(client, app):
+    post(client, "/contacts", {"first_name": "Sized", "notes": "x" * 1000})
+    file = client.get("/backup").data
+    app.config.update(MAX_CONTENT_LENGTH=512, MAX_BACKUP_SIZE=len(file))
+    assert client.get("/backup").data == file
+    other = app.test_client()
+    assert b"Restore a backup" in other.get("/").data
+    response = post(other, "/backup/restore", {"file": (io.BytesIO(file + b" "), "oversized.json")})
+    assert b"This backup is too large to restore." in response.data
+    assert len(records(app)) == 1
+    assert b"Restored 1 connection" in post(
+        other, "/backup/restore", {"file": (io.BytesIO(file), "relay-backup.json")}
+    ).data
+    app.config["MAX_BACKUP_SIZE"] = len(file) - 1
+    download = client.get("/backup")
+    assert "Content-Disposition" not in download.headers
+    response = client.get(download.location)
+    assert b"No file was downloaded. Keep your cookies" in response.data
 
 
 def test_validation_xss_and_large_file(client, app):
