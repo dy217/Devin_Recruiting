@@ -36,7 +36,18 @@ if (bulkMove) {
 const drawer = document.querySelector('[data-drawer]');
 if (drawer) {
   const close = drawer.querySelector('[aria-label="Close connection details"]');
+  const header = close.closest('.drawer-top');
   drawer.focus();
+  drawer.addEventListener('focusin', event => {
+    const target = event.target;
+    if (target === drawer || header.contains(target)) return;
+    requestAnimationFrame(() => {
+      if (document.activeElement !== target) return;
+      const top = parseFloat(getComputedStyle(drawer).scrollPaddingTop);
+      const overlap = drawer.getBoundingClientRect().top + top - target.getBoundingClientRect().top;
+      if (overlap > 0) drawer.scrollTop -= Math.ceil(overlap);
+    });
+  });
   // Keep keyboard focus inside the modal detail panel.
   document.addEventListener('keydown', event => {
     if (document.querySelector('dialog[open]')) return;
