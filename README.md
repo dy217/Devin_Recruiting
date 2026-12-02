@@ -1,5 +1,7 @@
 # Relay — LinkedIn recruiting tracker
 
+This is for new use cases for Recruiting via Devin Bot.
+
 A focused personal recruiting workspace for the connections you already know.
 Import LinkedIn's connections CSV, search your network, track six recruiting
 stages, save notes, and schedule follow-ups. List and pipeline board views share
@@ -74,3 +76,4 @@ the workbench layout, neutral surfaces, blue primary actions, a custom network
 icon, and locally hosted Inter (SIL Open Font License included in `static/`).
 The responsive interface works on mobile and desktop, with keyboard-accessible
 dialogs, visible focus states, and a focus-trapped connection editor.
+||||||| 87daccc
